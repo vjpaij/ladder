@@ -14,6 +14,7 @@ const pushLogos = (urls, domain) => {
 const KNOWN_STOCK_DOMAINS = {
   'ATHERENERG': 'atherenergy.com',
   'CORONA': 'coronaremedies.com',
+  'CUPID': 'cupidlimited.com',
   'GABRIEL': 'anandgroupindia.com',
   'INDGN': 'indegene.com',
   'RADICO': 'radicokhaitan.com',
@@ -88,6 +89,7 @@ const KNOWN_STOCK_LOGOS = {
   'SHADOWFAX': '/logos/shadowfax.png',
   'SWANDEF': '/logos/swandef.png',
   'GROWW': '/logos/groww.png',
+  'CUPID': '/logos/cupid.png',
   'JNPR': '/logos/jnpr.png',
   'JNPS': '/logos/jnps.png'
 };

@@ -1,9 +1,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 
 const CACHE_DIR = path.join(process.cwd(), 'data', 'screener_cache');
+const BUNDLE_FILE = path.join(process.cwd(), 'data', 'screener_fundamentals_bundle.json.gz');
 const METADATA_FILE = path.join(process.cwd(), 'data', 'asset_metadata.json');
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days TTL
+
+export function isFundamentalsUsable(data) {
+  if (!data || typeof data !== 'object') return false;
+  if (!['AVAILABLE', 'PARTIAL'].includes(data.status)) return false;
+  const hasAnnual = Array.isArray(data.annualSales) && data.annualSales.length >= 1;
+  const hasQuarterly = Array.isArray(data.quarterlySales) && data.quarterlySales.length >= 1;
+  const hasRatios = Number.isFinite(Number(data.rocePct)) || Number.isFinite(Number(data.roePct));
+  return hasAnnual || hasQuarterly || hasRatios;
+}
 
 function ensureCacheDir() {
   if (!fs.existsSync(CACHE_DIR)) {
@@ -455,3 +466,68 @@ export async function preloadAllHeldFundamentals(holdings = []) {
   }
   return results;
 }
+
+/**
+ * Bundles all usable cached Screener JSONs into a single gzip archive
+ * (data/screener_fundamentals_bundle.json.gz) for zero-egress cloud & Render sync.
+ */
+export function buildScreenerFundamentalsBundle() {
+  if (!fs.existsSync(CACHE_DIR)) return { count: 0, bytes: 0 };
+  const bundle = {};
+  for (const file of fs.readdirSync(CACHE_DIR)) {
+    if (!file.endsWith('.json')) continue;
+    const sym = file.slice(0, -5).toUpperCase();
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(CACHE_DIR, file), 'utf8'));
+      if (isFundamentalsUsable(parsed)) {
+        bundle[sym] = parsed;
+      }
+    } catch { /* skip malformed file */ }
+  }
+  const count = Object.keys(bundle).length;
+  if (count === 0) return { count: 0, bytes: 0 };
+  const gz = zlib.gzipSync(JSON.stringify(bundle));
+  const tmpFile = `${BUNDLE_FILE}.tmp`;
+  fs.writeFileSync(tmpFile, gz);
+  fs.renameSync(tmpFile, BUNDLE_FILE);
+  return { count, bytes: gz.length };
+}
+
+/**
+ * Hydrates data/screener_cache/*.json from data/screener_fundamentals_bundle.json.gz
+ * when individual cache files are missing (e.g., Render / fresh cloud container).
+ */
+export function hydrateScreenerCacheFromBundle({ overwrite = false } = {}) {
+  if (!fs.existsSync(BUNDLE_FILE)) return { hydrated: 0, total: 0 };
+  ensureCacheDir();
+  try {
+    const bundle = JSON.parse(zlib.gunzipSync(fs.readFileSync(BUNDLE_FILE)).toString('utf8'));
+    let hydrated = 0;
+    const entries = Object.entries(bundle || {});
+    for (const [sym, data] of entries) {
+      if (!isFundamentalsUsable(data)) continue;
+      const targetPath = path.join(CACHE_DIR, `${cleanSymbol(sym)}.json`);
+      if (overwrite || !fs.existsSync(targetPath)) {
+        fs.writeFileSync(targetPath, JSON.stringify(data, null, 2), 'utf8');
+        hydrated++;
+      }
+    }
+    if (hydrated > 0) {
+      console.log(`[Screener Bundle] Hydrated ${hydrated} company fundamental profiles into data/screener_cache/`);
+    }
+    return { hydrated, total: entries.length };
+  } catch (err) {
+    console.warn('[Screener Bundle] Failed to hydrate cache from bundle:', err.message);
+    return { hydrated: 0, total: 0 };
+  }
+}
+
+// Auto-hydrate on module load when data/screener_cache is missing or sparse (e.g. cloud boot)
+try {
+  const existingCount = fs.existsSync(CACHE_DIR)
+    ? fs.readdirSync(CACHE_DIR).filter(f => f.endsWith('.json')).length
+    : 0;
+  if (existingCount < 100 && fs.existsSync(BUNDLE_FILE)) {
+    hydrateScreenerCacheFromBundle();
+  }
+} catch { /* ignore */ }

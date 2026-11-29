@@ -1,5 +1,60 @@
 [
   {
+    "id": "log_1795930623860_2baf4",
+    "jobType": "STOCK_ANALYSIS_EOD",
+    "jobName": "Daily Stock Analysis Audit (11:45 PM IST)",
+    "scheduledTime": "06:30 PM IST",
+    "runTime": "2026-11-29T05:37:03.860Z",
+    "status": "SUCCESS",
+    "durationMs": 6354,
+    "details": "Evaluated 49 active Indian equity holdings. 47 in Stage 2 Compounding, 0 technical trim, 0 on watch. Data integrity: 67.3% (16 anomalies). Recorded 0 state transition(s).",
+    "error": null
+  },
+  {
+    "id": "log_1795930617502_pjqgj",
+    "jobType": "EOD_REBUILD",
+    "jobName": "EOD Valuation Rebuild (11:45 PM IST)",
+    "scheduledTime": "11:45 PM IST",
+    "runTime": "2026-11-29T05:36:57.502Z",
+    "status": "SUCCESS",
+    "durationMs": 31337,
+    "details": "Rebuilt portfolio EOD logs and synchronized historical valuations.",
+    "error": null
+  },
+  {
+    "id": "log_1795930607129_a2i72",
+    "jobType": "SELF_HEALING",
+    "jobName": "Midnight Comprehensive Self-Healing",
+    "scheduledTime": "00:05 AM IST",
+    "runTime": "2026-11-29T05:36:47.129Z",
+    "status": "SUCCESS",
+    "durationMs": 20642,
+    "details": "Self-healing completed. Healed FX dates: 0, Healed Prices: 0.",
+    "error": null
+  },
+  {
+    "id": "log_1795930591951_bh18o",
+    "jobType": "CLOUD_BACKUP",
+    "jobName": "Automated Daily Cloud Backup",
+    "scheduledTime": "08:25 AM IST",
+    "runTime": "2026-11-29T05:36:31.951Z",
+    "status": "SUCCESS",
+    "durationMs": 5452,
+    "details": "Lossless gzip backup saved to Supabase Storage (ladder_backup_2026-11-29T05-36-26-503Z.json.gz).",
+    "error": null
+  },
+  {
+    "id": "log_1795873722293_z6dxo",
+    "jobType": "STOCK_ANALYSIS_EOD",
+    "jobName": "Daily Stock Analysis Audit (BOOT)",
+    "scheduledTime": "06:30 PM IST",
+    "runTime": "2026-11-28T13:48:42.291Z",
+    "status": "SUCCESS",
+    "durationMs": 3717,
+    "details": "Evaluated 49 active Indian equity holdings. 48 in Stage 2 Compounding, 0 technical trim, 0 on watch. Data integrity: 67.3% (16 anomalies). Recorded 0 state transition(s).",
+    "error": null
+  },
+  {
     "id": "log_1795872468760_9b054",
     "jobType": "STOCK_ANALYSIS_EOD",
     "jobName": "Daily Stock Analysis Audit (BOOT)",
@@ -5442,61 +5497,6 @@
     "status": "SUCCESS",
     "durationMs": 4644,
     "details": "Evaluated 55 active Indian equity holdings. 34 in Stage 2 Compounding, 11 technical trim, 5 on watch. Data integrity: 98.2% (1 anomalies). Recorded 0 state transition(s).",
-    "error": null
-  },
-  {
-    "id": "log_1793727433543_afzwy",
-    "jobType": "EOD_REBUILD",
-    "jobName": "EOD Valuation Rebuild (06:30 PM IST)",
-    "scheduledTime": "06:30 PM IST",
-    "runTime": "2026-11-03T17:37:13.543Z",
-    "status": "SUCCESS",
-    "durationMs": 29571387,
-    "details": "Rebuilt portfolio EOD logs and synchronized historical valuations.",
-    "error": null
-  },
-  {
-    "id": "log_1793727404702_spsre",
-    "jobType": "CLOUD_BACKUP",
-    "jobName": "Automated Daily Cloud Backup",
-    "scheduledTime": "08:25 AM IST",
-    "runTime": "2026-11-03T17:36:44.702Z",
-    "status": "SUCCESS",
-    "durationMs": 29542529,
-    "details": "Lossless gzip backup saved to Supabase Storage (ladder_backup_2026-11-03T09-24-22-182Z.json.gz).",
-    "error": null
-  },
-  {
-    "id": "log_1793727396573_c72rs",
-    "jobType": "SELF_HEALING",
-    "jobName": "Midnight Comprehensive Self-Healing",
-    "scheduledTime": "00:05 AM IST",
-    "runTime": "2026-11-03T17:36:36.573Z",
-    "status": "SUCCESS",
-    "durationMs": 29534417,
-    "details": "Self-healing completed. Healed FX dates: 0, Healed Prices: 0.",
-    "error": null
-  },
-  {
-    "id": "log_1793591252464_y3xbp",
-    "jobType": "STOCK_ANALYSIS_EOD",
-    "jobName": "Daily Stock Analysis Audit (07:00 AM IST)",
-    "scheduledTime": "06:30 PM IST",
-    "runTime": "2026-11-02T03:47:32.464Z",
-    "status": "SUCCESS",
-    "durationMs": 6283,
-    "details": "Evaluated 55 active Indian equity holdings. 34 in Stage 2 Compounding, 11 technical trim, 5 on watch. Data integrity: 98.2% (1 anomalies). Recorded 1 state transition(s).",
-    "error": null
-  },
-  {
-    "id": "log_1793591246179_fxo76",
-    "jobType": "EOD_REBUILD",
-    "jobName": "EOD Valuation Rebuild (07:00 AM IST)",
-    "scheduledTime": "07:00 AM IST",
-    "runTime": "2026-11-02T03:47:26.179Z",
-    "status": "SUCCESS",
-    "durationMs": 119001,
-    "details": "Rebuilt portfolio EOD logs and synchronized historical valuations.",
     "error": null
   }
 ]

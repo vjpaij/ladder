@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import zlib from 'node:zlib';
 import { supabaseAdmin } from '../../supabaseAdminClient.js';
+import { hydrateScreenerCacheFromBundle } from './screenerFundamentalsProvider.js';
 
 const DATA_DIR = path.join(process.cwd(), 'data');
 const STATE_FILE = path.join(DATA_DIR, 'stock_intelligence_state.json');
@@ -327,7 +328,8 @@ export function getStateHistory(userId, holdingId = null) {
 const SNAPSHOT_SYNC_FILES = [
   { local: 'buy_analysis_snapshot.json.gz', cloud: 'configs/buy_analysis_snapshot.json.gz', isGz: true },
   { local: 'stock_intelligence_overview.json', cloud: 'configs/stock_intelligence_overview.json.gz', isGz: false },
-  { local: 'stock_intelligence_action_plan.json.gz', cloud: 'configs/stock_intelligence_action_plan.json.gz', isGz: true }
+  { local: 'stock_intelligence_action_plan.json.gz', cloud: 'configs/stock_intelligence_action_plan.json.gz', isGz: true },
+  { local: 'screener_fundamentals_bundle.json.gz', cloud: 'configs/screener_fundamentals_bundle.json.gz', isGz: true, isRawGz: true }
 ];
 
 export async function uploadStockIntelligenceSnapshotsToCloud() {
@@ -364,8 +366,11 @@ export async function restoreStockIntelligenceSnapshotsFromCloud() {
       if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
       fs.writeFileSync(filePath, outBuf);
       // Also write unpacked .json when downloading .json.gz so cold reads never read a stale unpacked JSON file
-      if (item.isGz && item.local.endsWith('.gz')) {
+      if (item.isGz && item.local.endsWith('.gz') && !item.isRawGz) {
         fs.writeFileSync(path.join(DATA_DIR, item.local.slice(0, -3)), zlib.gunzipSync(outBuf));
+      }
+      if (item.local === 'screener_fundamentals_bundle.json.gz') {
+        hydrateScreenerCacheFromBundle();
       }
       restored++;
     } catch (err) {

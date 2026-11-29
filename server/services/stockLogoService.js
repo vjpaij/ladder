@@ -212,6 +212,7 @@ const LOCAL_ASSET_LOGOS = {
   'SHADOWFAX': '/logos/shadowfax.png',
   'SWANDEF': '/logos/swandef.png',
   'GROWW': '/logos/groww.png',
+  'CUPID': '/logos/cupid.png',
   'JNPR': '/logos/jnpr.png',
   'JNPS': '/logos/jnps.png'
 };

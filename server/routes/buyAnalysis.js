@@ -27,7 +27,7 @@ import { buildCandidateUniverse, addToWatchlist, removeFromWatchlist, loadWatchl
 import { batchComputeEarningsCatalysts, getFullEarningsCalendar } from '../services/stockIntelligence/earningsCatalystService.js';
 import { fetchNewsSignals, loadNewsCache, buildUniverseNewsMap } from '../services/stockIntelligence/newsIntelService.js';
 import { loadSipPlan, buildSipPlan, shouldGenerateSipPlan } from '../services/stockIntelligence/sipPositionBuilder.js';
-import { fetchCompanyFundamentals } from '../services/stockIntelligence/screenerFundamentalsProvider.js';
+import { fetchCompanyFundamentals, isFundamentalsUsable, buildScreenerFundamentalsBundle, hydrateScreenerCacheFromBundle } from '../services/stockIntelligence/screenerFundamentalsProvider.js';
 import { logSyncEvent } from '../services/syncLogService.js';
 
 const router = express.Router();
@@ -39,7 +39,7 @@ let _buyAnalysisInFlightPromise = null;
 const BUY_CACHE_TTL_MS = 15 * 60 * 1000;
 const SNAPSHOT_FILE = path.join(process.cwd(), 'data', 'buy_analysis_snapshot.json');
 
-export const BUY_ANALYSIS_RULE_VERSION = 'v8.4.6';
+export const BUY_ANALYSIS_RULE_VERSION = 'v8.4.7';
 
 function saveBuySnapshotToDisk(snapshotObj) {
   try {
@@ -61,6 +61,12 @@ let _fundamentalsCacheMap = null;
 
 function loadCachedFundamentalsForSymbols(symbols = []) {
   const cacheDir = path.join(process.cwd(), 'data', 'screener_cache');
+  const existingFiles = fs.existsSync(cacheDir)
+    ? fs.readdirSync(cacheDir).filter(f => f.endsWith('.json'))
+    : [];
+  if (existingFiles.length < 100) {
+    hydrateScreenerCacheFromBundle();
+  }
   if (!fs.existsSync(cacheDir)) return {};
 
   if (!_fundamentalsCacheMap) {
@@ -71,7 +77,10 @@ function loadCachedFundamentalsForSymbols(symbols = []) {
         if (!file.endsWith('.json')) continue;
         const sym = file.slice(0, -5).toUpperCase();
         try {
-          const parsed = JSON.parse(fs.readFileSync(path.join(cacheDir, file), 'utf8')); if (Array.isArray(parsed.annualSales) && parsed.annualSales.length >= 1) { _fundamentalsCacheMap[sym] = parsed; }
+          const parsed = JSON.parse(fs.readFileSync(path.join(cacheDir, file), 'utf8'));
+          if (isFundamentalsUsable(parsed)) {
+            _fundamentalsCacheMap[sym] = parsed;
+          }
         } catch (_) {}
       }
     } catch (_) {}
@@ -128,6 +137,8 @@ async function processNextWarmingItem() {
     if (_backgroundQueue.length > 0) {
       _warmingTimeout = setTimeout(processNextWarmingItem, 1500);
     } else {
+      try { buildScreenerFundamentalsBundle(); } catch (_) {}
+      _buyAnalysisCacheTimestamp = 0; // Trigger SWR refresh on next read so warmed fundamentals surface
       console.log('[Buy Analysis] Background warming queue completed.');
     }
   }
@@ -322,7 +333,7 @@ async function _executeBuyAnalysisEngine({ forceRefresh = false } = {}) {
     fundamentalsMap,
     earningsCatalystsMap,
     newsMap,
-    { today, maxResults: 1000, includeSipPlans: true, sellAnalyses }
+    { today, maxResults: 2500, includeSipPlans: true, sellAnalyses }
   );
 
   // Filter institutional quality: strictly exclude penny stocks (< ₹20) and microcaps (< ₹1,000 Cr)
@@ -405,8 +416,6 @@ router.get('/buy-analysis', authenticateToken, async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 router.post('/buy-analysis/refresh-fundamentals', authenticateToken, async (req, res) => {
   try {
-    invalidateBuyCache();
-
     const symbol = req.body?.symbol;
     if (symbol) {
       const clean = String(symbol).toUpperCase().replace(/\.(NS|BO)$/i, '');
@@ -415,14 +424,17 @@ router.post('/buy-analysis/refresh-fundamentals', authenticateToken, async (req,
       if (_fundamentalsCacheMap) {
         _fundamentalsCacheMap[clean] = fund;
       }
+      try { buildScreenerFundamentalsBundle(); } catch (_) {}
 
-      // Fast single-symbol update without running a full 500-stock recalculation
+      // Fast single-symbol update without running a full universe recalculation
       if (_buyAnalysisCache && Array.isArray(_buyAnalysisCache.analyses)) {
+        const existingItem = _buyAnalysisCache.analyses.find(a => a.symbol === clean);
         const candidate = {
           symbol: clean,
-          name: fund.name || clean,
-          source: 'Manual Refresh',
-          inPortfolio: false
+          name: fund.name || existingItem?.name || clean,
+          source: existingItem?.source || 'Manual Refresh',
+          inPortfolio: Boolean(existingItem?.inPortfolio),
+          currentPrice: existingItem?.currentPrice
         };
         const history = await loadHistoricalPricesAsync();
         const singleAnalysis = buildBuyAnalyses([candidate], history, { [clean]: fund }, {}, {}, { today: getTodayIST() });
@@ -435,15 +447,19 @@ router.post('/buy-analysis/refresh-fundamentals', authenticateToken, async (req,
             _buyAnalysisCache.analyses.unshift(updatedItem);
           }
           _buyAnalysisCache.summary = buildBuyPortfolioSummary(_buyAnalysisCache.analyses);
+          _buyAnalysisCacheTimestamp = Date.now();
           saveBuySnapshotToDisk(_buyAnalysisCache);
           return res.json({ symbol: clean, fundamentals: fund, analysis: updatedItem, summary: _buyAnalysisCache.summary });
         }
       }
 
+      invalidateBuyCache();
       const freshResult = await runBuyAnalysisEngine({ forceRefresh: false });
       const updatedAnalysis = freshResult.analyses?.find(a => a.symbol === clean);
       return res.json({ symbol: clean, fundamentals: fund, analysis: updatedAnalysis, summary: freshResult.summary });
     }
+
+    invalidateBuyCache();
 
     // Background refresh for top candidates (portfolio + watchlist + leading buy setups)
     const [holdings] = await Promise.all([db.select('holdings')]);
