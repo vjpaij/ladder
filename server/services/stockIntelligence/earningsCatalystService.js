@@ -64,7 +64,7 @@ function estimateQ2ResultDate(symbol, sector = '') {
     const day = 19 + (Math.abs(hash) % 6);
     return `2026-10-${String(day).padStart(2, '0')}`;
   }
-  if (/bank|finan|nbfc|insur/i.test(sector)) {
+  if (/bank|finan|nbfc|insur|capital market|asset management/i.test(sector)) {
     const day = 21 + (Math.abs(hash) % 8);
     return `2026-10-${String(day).padStart(2, '0')}`;
   }

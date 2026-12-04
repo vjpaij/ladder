@@ -3,8 +3,10 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import YahooFinance from 'yahoo-finance2';
 import { supabase } from '../server/supabaseClient.js';
+import { supabaseAdmin } from '../server/supabaseAdminClient.js';
 import { db, initDatabase } from '../server/db.js';
-import { normalizeSector } from './sync_mf_holdings.mjs';
+import { resolveCanonicalSector } from '../src/components/reports/reportsConstants.js';
+import { parseScreenerIndustryHierarchy } from '../server/services/stockIntelligence/screenerFundamentalsProvider.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -39,9 +41,10 @@ export async function fetchStockMetadata(symbol, category_id = 'in_stocks') {
     try {
       const res = await yf.quoteSummary(sym, { modules: ['summaryProfile', 'price'] });
       if (res && (res.summaryProfile?.sector || res.summaryProfile?.industry)) {
-        const rawSector = res.summaryProfile.sector || res.summaryProfile.industry;
-        const sector = normalizeSector(rawSector);
-        const industry = res.summaryProfile.industry || sector;
+        const rawSector = res.summaryProfile.sector || '';
+        const industry = res.summaryProfile.industry || rawSector || null;
+        const name = res.price?.shortName || res.price?.longName || cleanSym;
+        const sector = resolveCanonicalSector({ sector: rawSector, industry }, name, cleanSym);
         const marketCapRaw = res.price?.marketCap || 0;
         const mcapCr = Math.round(marketCapRaw / 1e7);
 
@@ -54,11 +57,11 @@ export async function fetchStockMetadata(symbol, category_id = 'in_stocks') {
 
         return {
           symbol: cleanSym,
-          name: res.price?.shortName || res.price?.longName || cleanSym,
+          name,
           market_cap: mcapCr || 5000,
           mcap_category,
           sector,
-          industry
+          industry: industry || sector
         };
       }
     } catch (e) {
@@ -98,15 +101,21 @@ export async function fetchStockMetadata(symbol, category_id = 'in_stocks') {
         const mCapMatch = html.match(/Market Cap[\s\S]*?class="number">([\d,]+)/i);
         const mcapCr = mCapMatch ? Number(mCapMatch[1].replace(/,/g, '')) : null;
 
-        const sectorMatch = html.match(/title="Broad Sector">([^<]+)<\/a>/i) || html.match(/Sector:[\s\S]*?<a[^>]*>([^<]+)<\/a>/i);
-        const industryMatch = html.match(/title="Industry">([^<]+)<\/a>/i) || html.match(/Industry:[\s\S]*?<a[^>]*>([^<]+)<\/a>/i);
+        const hierarchy = parseScreenerIndustryHierarchy(html);
         const nameMatch = html.match(/<h1[^>]*>([^<]+)<\/h1>/i);
         const name = nameMatch ? nameMatch[1].trim() : cleanSym;
 
-        let sector = sectorMatch ? sectorMatch[1].trim() : null;
-        let industry = industryMatch ? industryMatch[1].trim() : null;
-        if (!sector && industry) sector = industry;
-        sector = normalizeSector(sector);
+        const industry = hierarchy.basicIndustry || hierarchy.broadIndustry || hierarchy.sector || null;
+        const sector = resolveCanonicalSector(
+          {
+            basicIndustry: hierarchy.basicIndustry,
+            broadIndustry: hierarchy.broadIndustry,
+            industry,
+            sector: hierarchy.sector
+          },
+          name,
+          cleanSym
+        );
 
         let mcap_category = 'Small Cap';
         if (mcapCr >= 500000) mcap_category = 'Mega Cap';
@@ -149,10 +158,11 @@ export async function syncAssetMetadata(forceRefreshAll = false) {
   console.log('[Metadata Sync] Initializing Database & Holdings...');
   await initDatabase();
 
+  const dbClient = supabaseAdmin || supabase;
   const holdings = await db.select('holdings');
 
   // Read existing metadata from DB
-  const { data: existingDb } = await supabase.from('asset_metadata').select('*');
+  const { data: existingDb } = await dbClient.from('asset_metadata').select('*');
   const existingMap = {};
   if (existingDb) {
     existingDb.forEach(m => { existingMap[m.symbol] = m; });
@@ -167,8 +177,13 @@ export async function syncAssetMetadata(forceRefreshAll = false) {
       if (!sym) return;
 
       const existing = existingMap[sym];
-      // Keep existing if already has a valid sector and market_cap
-      const isFresh = existing && existing.market_cap && existing.sector && existing.sector !== 'Unknown' && existing.sector !== 'Industrials' && existing.last_updated && (Date.now() - new Date(existing.last_updated).getTime() < 30 * 24 * 3600 * 1000);
+      const hasPoisonedLegacySector = existing && (
+        !existing.sector ||
+        ['Unknown', 'Industrials', 'Diversified & Other', 'General'].includes(existing.sector) ||
+        (existing.sector === 'Capital Goods & Heavy Engineering' && (!existing.industry || existing.industry === 'Diversified & Other'))
+      );
+      // Keep existing if already has a valid resolved sector and market_cap
+      const isFresh = existing && existing.market_cap && !hasPoisonedLegacySector && existing.last_updated && (Date.now() - new Date(existing.last_updated).getTime() < 30 * 24 * 3600 * 1000);
 
       if (!forceRefreshAll && isFresh) {
         results.push(existing);
@@ -199,13 +214,14 @@ export async function syncAssetMetadata(forceRefreshAll = false) {
       let meta = await fetchStockMetadata(sym, item.category_id);
       
       if (!meta) {
+        const resolvedFallback = resolveCanonicalSector({}, item.name || sym, sym);
         meta = {
           symbol: sym,
           name: item.name || sym,
           market_cap: 5000,
           mcap_category: 'Small Cap',
-          sector: 'Diversified & Other',
-          industry: 'Diversified'
+          sector: resolvedFallback,
+          industry: resolvedFallback
         };
       }
 
@@ -221,7 +237,7 @@ export async function syncAssetMetadata(forceRefreshAll = false) {
       };
 
       results.push(record);
-      await supabase.from('asset_metadata').upsert(record);
+      await dbClient.from('asset_metadata').upsert(record);
       console.log(`Synced ${sym}: ₹${meta.market_cap} Cr (${meta.mcap_category}) | ${meta.sector}`);
     }));
   }

@@ -905,6 +905,7 @@ export default function BuyAnalysisView({ embedded = false, onStatsChange, holdi
   const [refreshing, setRefreshing] = useState(false);
   const [signalFilter, setSignalFilter] = useState('ALL');
   const [sourceFilter, setSourceFilter] = useState('ALL');
+  const [sectorFilter, setSectorFilter] = useState('ALL');
   const [badgeFilter, setBadgeFilter] = useState('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState('signal'); // 'signal' | 'score' | 'gainPct'
@@ -1057,6 +1058,19 @@ export default function BuyAnalysisView({ embedded = false, onStatsChange, holdi
     }
   };
 
+  const availableSectors = useMemo(() => {
+    if (!data?.analyses) return [];
+    const set = new Set();
+    data.analyses.forEach(a => {
+      const mcap = Number(a.marketCapCr ?? a.marketCap) || 0;
+      const price = Number(a.currentPrice ?? a.cmp) || 0;
+      if (price > 0 && price < 20.00) return;
+      if (mcap > 0 && mcap < 1000) return;
+      if (a.sector) set.add(a.sector);
+    });
+    return [...set].sort((a, b) => a.localeCompare(b));
+  }, [data?.analyses]);
+
   // Filter and sort analyses
   const filteredAnalyses = useMemo(() => {
     if (!data?.analyses) return [];
@@ -1077,6 +1091,10 @@ export default function BuyAnalysisView({ embedded = false, onStatsChange, holdi
     // Source filter
     if (sourceFilter !== 'ALL') {
       list = list.filter(a => a.source?.includes(sourceFilter));
+    }
+    // Sector filter
+    if (sectorFilter !== 'ALL') {
+      list = list.filter(a => a.sector === sectorFilter);
     }
     // Badge / Tag filter
     if (badgeFilter !== 'ALL') {
@@ -1109,7 +1127,11 @@ export default function BuyAnalysisView({ embedded = false, onStatsChange, holdi
     // Search
     if (searchQuery.trim()) {
       const q = searchQuery.trim().toUpperCase();
-      list = list.filter(a => a.symbol.includes(q) || (a.name || '').toUpperCase().includes(q));
+      list = list.filter(a =>
+        a.symbol.includes(q) ||
+        (a.name || '').toUpperCase().includes(q) ||
+        (a.sector || '').toUpperCase().includes(q)
+      );
     }
     // Sort
     if (sortBy === 'score') {
@@ -1123,7 +1145,7 @@ export default function BuyAnalysisView({ embedded = false, onStatsChange, holdi
       });
     }
     return list;
-  }, [data?.analyses, signalFilter, sourceFilter, badgeFilter, searchQuery, sortBy]);
+  }, [data?.analyses, signalFilter, sourceFilter, sectorFilter, badgeFilter, searchQuery, sortBy]);
 
   const innerContent = (
     <div className={embedded ? "space-y-5" : "p-4 md:p-6 max-w-7xl mx-auto space-y-5"}>
@@ -1232,6 +1254,19 @@ export default function BuyAnalysisView({ embedded = false, onStatsChange, holdi
             <option value="Watchlist">Watchlist</option>
           </select>
 
+          {/* Sector filter */}
+          <select
+            value={sectorFilter}
+            onChange={e => setSectorFilter(e.target.value)}
+            className="reports-subcard border rounded-lg px-3 py-1.5 text-sm focus:outline-none cursor-pointer"
+            style={{ color: 'var(--text-primary)', borderColor: 'var(--border-subtle)' }}
+          >
+            <option value="ALL">All Sectors</option>
+            {availableSectors.map(sec => (
+              <option key={sec} value={sec}>{sec}</option>
+            ))}
+          </select>
+
           {/* Badge / Tag filter */}
           <div className="flex items-center gap-1.5">
             <select
@@ -1283,7 +1318,7 @@ export default function BuyAnalysisView({ embedded = false, onStatsChange, holdi
             <input
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
-              placeholder="Search symbol or name..."
+              placeholder="Search symbol, name or sector..."
               className="w-full reports-subcard border rounded-lg pl-9 pr-8 py-1.5 text-sm focus:outline-none placeholder-[var(--text-muted)]"
               style={{ color: 'var(--text-primary)', borderColor: 'var(--border-subtle)' }}
             />

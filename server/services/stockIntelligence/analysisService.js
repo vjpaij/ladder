@@ -4,7 +4,7 @@ import { analyzeTechnicalTrend, normalizePriceSeries, observedReturn } from './t
 import { STOCK_EXIT_RULE_VERSION } from './backtestEngine.js';
 import { fetchCompanyFundamentals } from './screenerFundamentalsProvider.js';
 import { calculateXirr } from '../xirrCalculator.js';
-import { resolveCanonicalSector } from './buyAnalysisService.js';
+import { normalizeSector, resolveEquitySector } from './buyAnalysisService.js';
 
 function cleanSym(symbol) {
   return String(symbol || '').trim().toUpperCase().replace(/\.(NS|BO)$/i, '');
@@ -486,11 +486,7 @@ export function buildStockAnalyses(holdings, historicalPriceMap, { today, backte
       holdingId: String(holding.id),
       symbol: holding.symbol,
       name: holding.name || holding.symbol,
-      sector: (holding.sector && holding.sector !== 'Unknown')
-        ? holding.sector
-        : (meta?.sector && meta.sector !== 'Unknown')
-          ? meta.sector
-          : resolveCanonicalSector(meta || {}, holding.name, holding.symbol),
+      sector: resolveEquitySector({ holdingSector: holding.sector, meta, fundamentals: funds, name: holding.name, symbol: holding.symbol }),
       market_cap: (holding.market_cap && holding.market_cap !== 'Unknown')
         ? holding.market_cap
         : (meta?.mcap_category && meta.mcap_category !== 'Unknown')
@@ -967,7 +963,7 @@ export function resolveCanonicalGttOrder(a, activeGtt = null) {
     ema50,
     sma30,
     weinsteinStage: a.weinsteinStage || 2,
-    sector: a.sector || 'Diversified',
+    sector: a.sector ? normalizeSector(a.sector) : resolveEquitySector({ meta: a, fundamentals: a.fundamentals, name: a.name, symbol: a.symbol }),
     activeGttPrice,
     activeGttSetAt: activeGtt?.setAt || null,
     gttStatus,

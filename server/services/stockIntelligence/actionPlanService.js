@@ -23,7 +23,7 @@ import { validateAndHealStockData } from './dataIntegrityValidator.js';
 import { getTodayIST } from '../marketCalendar.js';
 import { liveQuoteCache, resolveHoldingPrice } from '../priceEngine.js';
 import { getIntelligenceConfig, pruneActiveStopLosses } from './repository.js';
-import { resolveCanonicalSector } from './buyAnalysisService.js';
+import { resolveEquitySector } from './buyAnalysisService.js';
 import { BUY_ANALYSIS_RULE_VERSION } from '../../routes/buyAnalysis.js';
 import { calculateMarketOpportunity } from './marketOpportunityEngine.js';
 import { resolveCanonicalBaseSymbol } from './symbolAliasService.js';
@@ -203,7 +203,7 @@ export async function computeActionPlanBase({
   // Compute Dynamic Sector Breadth & Group Momentum across universe (weighted by Bullish % + 6m Relative Strength)
   const sectorStats = {};
   buyAnalyses.forEach(x => {
-    const s = resolveCanonicalSector(x.fundamentals, x.name, x.symbol) || x.sector || 'Diversified & Other';
+    const s = resolveEquitySector({ holdingSector: x.sector, meta: x, fundamentals: x.fundamentals, name: x.name, symbol: x.symbol });
     if (!sectorStats[s]) sectorStats[s] = { total: 0, bullish: 0, scores: [], rsSum: 0, rsCount: 0 };
     sectorStats[s].total++;
     if (['STRONG_BUY', 'BUY'].includes(x.buySignal)) sectorStats[s].bullish++;
@@ -740,7 +740,7 @@ export async function computeActionPlanBase({
       priorityRank += 300;
     }
 
-    const candSector = resolveCanonicalSector(x.fundamentals, x.name, x.symbol) || x.sector || 'Diversified & Other';
+    const candSector = resolveEquitySector({ holdingSector: x.sector, meta: x, fundamentals: x.fundamentals, name: x.name, symbol: x.symbol });
     if (top3Sectors.includes(candSector)) {
       priorityRank += 150;
     } else if (topSectors.includes(candSector)) {
@@ -789,7 +789,7 @@ export async function computeActionPlanBase({
       ema50: Number(x.ema50) || 0,
       pctFromEma50: Number(x.pctFromEma50) || (x.ema50 > 0 ? ((cmp - x.ema50) / x.ema50) * 100 : 0),
       pctFromHigh52w: Number(x.pctFromHigh52w ?? x.pctFrom52wHigh) || 0,
-      sector: resolveCanonicalSector(x.fundamentals, x.name, x.symbol) || x.sector || 'Diversified & Other',
+      sector: candSector,
       mcap: Number(x.marketCapCr) || 0,
       market_cap: x.market_cap || (Number(x.marketCapCr) >= 500000 ? 'Mega Cap' : Number(x.marketCapCr) >= 85000 ? 'Large Cap' : Number(x.marketCapCr) >= 27500 ? 'Mid Cap' : Number(x.marketCapCr) >= 5000 ? 'Small Cap' : 'Micro Cap'),
       market_cap_cr: Number(x.marketCapCr) || null
@@ -1025,7 +1025,7 @@ export async function computeActionPlanBase({
         stage: a.weinsteinStage || 2,
         sma30: round2(sma30),
         pnlPct: Number((a.pnlPct || 0).toFixed(2)),
-        sector: a.sector || 'Diversified',
+        sector: resolveEquitySector({ holdingSector: a.sector, meta: a, fundamentals: a.fundamentals, name: a.name, symbol: a.symbol }),
         statusTag: isPilotTranche ? 'PILOT / POST-TRIM RUNNER (SCALE UP)' : (weightPct >= 4.0 ? 'CORE POSITION' : 'ACCUMULATION CANDIDATE')
       };
     })
@@ -1229,7 +1229,7 @@ export async function generateActionPlan({
     const effectiveTargetShares = cand.targetShares;
     const effectiveAmount = effectiveTargetShares * cand.cmp;
 
-    const candSector = cand.sector || 'Diversified';
+    const candSector = resolveEquitySector({ holdingSector: cand.sector, meta: cand, fundamentals: cand.fundamentals, name: cand.name, symbol: cand.symbol });
     const currentSectorSpend = sectorSpendMap[candSector] || 0;
     const currentSectorCount = sectorCountMap[candSector] || 0;
 

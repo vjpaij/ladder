@@ -12,7 +12,7 @@ import crypto from 'node:crypto';
 import db from '../db.js';
 import { calculateTradingCharges } from './tradingChargesCalculator.js';
 import { getHistoricalFxRate, getBestFxRate } from './fxRateStore.js';
-import { resolveCanonicalSector } from './stockIntelligence/buyAnalysisService.js';
+import { resolveEquitySector } from './stockIntelligence/buyAnalysisService.js';
 
 import zlib from 'node:zlib';
 import { createClient } from '@supabase/supabase-js';
@@ -26,24 +26,29 @@ let cachedJournal = null;
 let adminClient = null;
 
 let cachedMetadataMap = null;
+let cachedMetadataMtimeMs = 0;
 function getMetadataMap() {
-  if (cachedMetadataMap) return cachedMetadataMap;
-  cachedMetadataMap = new Map();
+  const metaPath = path.join(DATA_DIR, 'asset_metadata.json');
   try {
-    const metaPath = path.join(DATA_DIR, 'asset_metadata.json');
     if (fs.existsSync(metaPath)) {
+      const mtimeMs = fs.statSync(metaPath).mtimeMs || 0;
+      if (cachedMetadataMap && mtimeMs === cachedMetadataMtimeMs) return cachedMetadataMap;
+      const map = new Map();
       const metaList = JSON.parse(fs.readFileSync(metaPath, 'utf8') || '[]');
       metaList.forEach(m => {
         if (m.symbol) {
-          cachedMetadataMap.set(m.symbol.toUpperCase().trim(), m);
-          cachedMetadataMap.set(m.symbol.replace(/\.(NS|BO)$/i, '').toUpperCase().trim(), m);
+          map.set(m.symbol.toUpperCase().trim(), m);
+          map.set(m.symbol.replace(/\.(NS|BO)$/i, '').toUpperCase().trim(), m);
         }
       });
+      cachedMetadataMap = map;
+      cachedMetadataMtimeMs = mtimeMs;
+      return cachedMetadataMap;
     }
   } catch (err) {
     console.warn('[TradingJournal] Could not load asset_metadata for sector mapping:', err.message);
   }
-  return cachedMetadataMap;
+  return cachedMetadataMap || new Map();
 }
 
 function getAdminClient() {
@@ -319,7 +324,7 @@ function enrichTrade(trade) {
   const metaMap = getMetadataMap();
   const cleanSym = (trade.symbol || '').replace(/\.(NS|BO)$/i, '').toUpperCase().trim();
   const metaRow = metaMap.get(cleanSym) || metaMap.get((trade.symbol || '').toUpperCase().trim());
-  const sector = trade.sector || (metaRow && metaRow.sector && metaRow.sector !== 'Unknown' ? metaRow.sector : resolveCanonicalSector(metaRow || {}, trade.name, trade.symbol));
+  const sector = resolveEquitySector({ holdingSector: trade.sector, meta: metaRow, name: trade.name, symbol: trade.symbol });
   const market_cap = trade.market_cap || metaRow?.mcap_category || metaRow?.capitalisation || 'Small Cap';
 
   return {
@@ -780,9 +785,7 @@ export function computeJournalStats(filters = {}) {
   closedTrades.forEach(t => {
     const cleanSym = (t.symbol || '').replace(/\.(NS|BO)$/i, '').toUpperCase().trim();
     const metaRow = metaMap.get(cleanSym) || metaMap.get((t.symbol || '').toUpperCase().trim());
-    const sec = t.sector && t.sector !== 'Unknown' && t.sector !== 'Diversified & Other' 
-      ? t.sector 
-      : (metaRow?.sector && metaRow.sector !== 'Unknown' ? metaRow.sector : resolveCanonicalSector(metaRow || {}, t.name, t.symbol)) || 'Diversified & Other';
+    const sec = resolveEquitySector({ holdingSector: t.sector, meta: metaRow, name: t.name, symbol: t.symbol });
     if (!sectorMap[sec]) {
       sectorMap[sec] = {
         sector: sec,
@@ -1546,11 +1549,12 @@ export async function getSymbolAggregatedTrades(filters = {}) {
 
     const clean = group.symbol.replace(/\.(NS|BO)$/i, '').toUpperCase().trim();
     const metaRow = metadataMap.get(clean) || metadataMap.get(group.symbol);
-    const sector = (holding && holding.sector && holding.sector !== 'Unknown')
-      ? holding.sector
-      : (metaRow && metaRow.sector && metaRow.sector !== 'Unknown')
-        ? metaRow.sector
-        : resolveCanonicalSector(metaRow || {}, group.name, group.symbol);
+    const sector = resolveEquitySector({
+      holdingSector: holding?.sector,
+      meta: metaRow,
+      name: group.name,
+      symbol: group.symbol
+    });
 
     const market_cap = (holding && holding.market_cap && holding.market_cap !== 'Unknown')
       ? holding.market_cap

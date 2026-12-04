@@ -211,9 +211,21 @@ test('Executive Strategy Builder: identifies extended runner (RPEL case) and pre
   assert.equal(strategy.riskAndExit.stopLoss, 1573.70);
 });
 
-test('Sector Resolver: does not misclassify Capital Goods into Pharma via "api" substring', () => {
-  const sec = resolveCanonicalSector({ sector: 'Capital Goods & Heavy Engineering', industry: 'Diversified & Other' }, 'Filatex India Ltd', 'FILATEX');
-  assert.equal(sec, 'Capital Goods & Heavy Engineering');
+test('Sector Resolver: does not misclassify Capital Goods into Pharma via "api" substring and assigns authentic sectors', () => {
+  const capGoodsSec = resolveCanonicalSector({ sector: 'Capital Goods', industry: 'Compressors, Pumps & Diesel Engines' }, 'Cummins India Ltd', 'CUMMINSIND');
+  assert.equal(capGoodsSec, 'Capital Goods & Heavy Engineering');
+
+  const textileSec = resolveCanonicalSector({ industry: 'Other Textile Products' }, 'Filatex India Ltd', 'FILATEX');
+  assert.equal(textileSec, 'Textiles & Apparel');
+
+  const defenceSec = resolveCanonicalSector({ industry: 'Aerospace & Defense' }, 'Hindustan Aeronautics Ltd', 'HAL');
+  assert.equal(defenceSec, 'Aerospace & Defence');
+
+  const shipyardDefenceSec = resolveCanonicalSector({}, 'Swan Defence & Heavy Industries Ltd', 'SWANDEF');
+  assert.equal(shipyardDefenceSec, 'Aerospace & Defence');
+
+  const metalSec = resolveCanonicalSector({ sector: 'Capital Goods & Heavy Engineering', basicIndustry: 'Other Industrial Metals & Mining' }, 'Hindustan Zinc Ltd', 'HINDZINC');
+  assert.equal(metalSec, 'Metals, Mining & Materials');
 
   const pharmaSec = resolveCanonicalSector({ sector: 'Pharmaceuticals & API Manufacturing' }, 'Test Pharma Ltd', 'TESTPHARMA');
   assert.equal(pharmaSec, 'Pharmaceuticals & Biotechnology');

@@ -27,7 +27,7 @@ import { invalidateBuyCache } from './buyAnalysis.js';
 import { invalidateStockIntelligenceCache } from './stockIntelligence.js';
 import { invalidateSummaryCache } from './summary.js';
 import { invalidateTxDatesCache, invalidateCalendarValuationCache } from './calendar.js';
-import { resolveCanonicalSector } from '../services/stockIntelligence/buyAnalysisService.js';
+import { resolveEquitySector } from '../services/stockIntelligence/buyAnalysisService.js';
 import { triggerEodRebuildIfPastDate } from '../services/eodSync.js';
 import { getLoanAmortizationData, settleAmortizationForMonth } from '../services/loanEngine.js';
 import { authenticateToken } from '../middleware/auth.js';
@@ -80,6 +80,17 @@ router.get('/holdings', authenticateToken, async (req, res) => {
 router.post('/holdings', authenticateToken, async (req, res) => {
   try {
     const { category_id, symbol, name, exchange, quantity, avg_buy_price, current_price, currency, sector, market_cap } = req.body;
+    const isEquity = category_id === 'in_stocks' || category_id === 'us_stocks';
+    let resolvedSector = null;
+    if (isEquity) {
+      const cleanSym = String(symbol || '').replace(/\.(NS|BO)$/i, '').trim().toUpperCase();
+      let metaRow = {};
+      try {
+        const metaList = await db.select('asset_metadata');
+        metaRow = (metaList || []).find(m => (m.symbol || '').toUpperCase() === cleanSym) || {};
+      } catch (_) {}
+      resolvedSector = resolveEquitySector({ holdingSector: sector, meta: metaRow, name, symbol });
+    }
     const newHolding = await db.insert('holdings', {
       category_id,
       symbol,
@@ -91,7 +102,7 @@ router.post('/holdings', authenticateToken, async (req, res) => {
       nse_price: exchange === 'NSE' ? Number(current_price || avg_buy_price) : 0,
       bse_price: exchange === 'BSE' ? Number(current_price || avg_buy_price) : 0,
       currency: currency || 'INR',
-      sector: sector || 'General',
+      sector: resolvedSector,
       market_cap: market_cap || 'Unknown',
       status: Number(quantity) > 0 ? 'active' : 'closed'
     });
@@ -1214,11 +1225,12 @@ router.get('/holding/:holdingId/detail', authenticateToken, async (req, res) => 
     const isEquity = holding.category_id === 'in_stocks' || holding.category_id === 'us_stocks';
     let detailSector = null;
     if (isEquity) {
-      detailSector = (holding.sector && holding.sector !== 'Unknown' && holding.sector !== 'US Equities')
-        ? holding.sector
-        : (metaRow.sector && metaRow.sector !== 'Unknown')
-          ? metaRow.sector
-          : resolveCanonicalSector(metaRow, holding.name, holding.symbol);
+      detailSector = resolveEquitySector({
+        holdingSector: holding.sector,
+        meta: metaRow,
+        name: holding.name,
+        symbol: holding.symbol
+      });
     }
     const detailMcap = resolveCanonicalMarketCap(metaRow, holding);
 
@@ -1421,6 +1433,25 @@ router.post('/add-investment', authenticateToken, async (req, res) => {
           portfolio === 'us_stocks' ? 'NASDAQ' :
             portfolio === 'mutual_funds' ? 'AMFI' : 'NPS';
 
+        const isEquityPortfolio = portfolio === 'in_stocks' || portfolio === 'us_stocks';
+        let resolvedSector = null;
+        let resolvedMcap = null;
+        if (isEquityPortfolio) {
+          const cleanSym = symbolKey.replace(/\.(NS|BO)$/i, '').trim().toUpperCase();
+          let metaRow = {};
+          try {
+            const metaList = await db.select('asset_metadata');
+            metaRow = (metaList || []).find(m => (m.symbol || '').toUpperCase() === cleanSym || (m.symbol || '').toUpperCase() === symbolKey) || {};
+          } catch (_) {}
+          resolvedSector = resolveEquitySector({
+            holdingSector: data.sector,
+            meta: metaRow,
+            name: name.trim(),
+            symbol: symbolKey
+          });
+          resolvedMcap = resolveCanonicalMarketCap(metaRow, { category_id: portfolio, market_cap: data.market_cap });
+        }
+
         const newHolding = await db.insert('holdings', {
           category_id: portfolio,
           symbol: symbolKey,
@@ -1430,6 +1461,8 @@ router.post('/add-investment', authenticateToken, async (req, res) => {
           avg_buy_price: 0,
           current_price: txPrice,
           currency: currency,
+          sector: resolvedSector,
+          market_cap: resolvedMcap,
           status: 'ACTIVE'
         });
         targetHolding = newHolding[0] || newHolding;

@@ -6,8 +6,7 @@ import db from '../db.js';
 import { supabase } from '../supabaseClient.js';
 import { fetchFxRate, liveQuoteCache, resolveHoldingPrice } from '../services/priceEngine.js';
 import { loadHistoricalPricesAsync } from '../services/historicalPriceStore.js';
-import { normalizeSector } from '../../src/components/reports/reportsConstants.js';
-import { resolveCanonicalSector } from '../services/stockIntelligence/buyAnalysisService.js';
+import { resolveEquitySector } from '../../src/components/reports/reportsConstants.js';
 import { computeHoldingValueINR } from '../services/portfolioCalculator.js';
 import { computeGrowthBenchmarks, invalidateBenchmarkCache } from '../services/benchmarkEngine.js';
 import { computeTaxPnl } from '../services/taxPnlService.js';
@@ -75,6 +74,16 @@ router.get('/reports/mf-holdings', authenticateToken, async (req, res) => {
       }
     }
 
+    const metaList = await db.select('asset_metadata');
+    const mfMetaMap = new Map();
+    (metaList || []).forEach(m => {
+      const sym = String(m.symbol || '').trim().toUpperCase();
+      if (sym) {
+        mfMetaMap.set(sym, m);
+        mfMetaMap.set(sym.replace(/\.(NS|BO)$/i, ''), m);
+      }
+    });
+
     const schemes = [];
     const aggregatedCompanies = {};
     const sectorDistribution = {};
@@ -85,12 +94,17 @@ router.get('/reports/mf-holdings', authenticateToken, async (req, res) => {
       const portfolio = mfPortfolios[code] || { companies: [] };
       const companiesWithVal = (portfolio.companies || []).map(c => {
         const allocatedVal = Number(((c.allocation_pct / 100) * scheme.currentValueINR).toFixed(2));
+        const cleanSym = String(c.symbol || '').replace(/\.(NS|BO)$/i, '').trim().toUpperCase();
+        const metaRow = cleanSym ? mfMetaMap.get(cleanSym) : null;
+        const resolvedSector = c.sector === 'Cash, Debt & Other'
+          ? 'Cash, Debt & Other'
+          : resolveEquitySector({ holdingSector: c.sector, meta: metaRow, name: c.company, symbol: c.symbol });
 
         if (!aggregatedCompanies[c.company]) {
           aggregatedCompanies[c.company] = {
             company: c.company,
             symbol: c.symbol,
-            sector: c.sector,
+            sector: resolvedSector,
             mcap_category: c.mcap_category,
             totalAllocatedINR: 0,
             schemes: []
@@ -104,8 +118,7 @@ router.get('/reports/mf-holdings', authenticateToken, async (req, res) => {
           valueINR: allocatedVal
         });
 
-        const s = c.sector || 'Diversified';
-        sectorDistribution[s] = (sectorDistribution[s] || 0) + allocatedVal;
+        sectorDistribution[resolvedSector] = (sectorDistribution[resolvedSector] || 0) + allocatedVal;
 
         const mc = c.mcap_category || 'Mid Cap';
         if (mcapDistribution[mc] !== undefined) {
@@ -116,6 +129,7 @@ router.get('/reports/mf-holdings', authenticateToken, async (req, res) => {
 
         return {
           ...c,
+          sector: resolvedSector,
           allocatedINR: allocatedVal
         };
       }).sort((a, b) => b.allocatedINR - a.allocatedINR);
@@ -263,10 +277,7 @@ router.get('/reports/sector-cap-performance', authenticateToken, async (req, res
         if (!isUS && !includeIndia) continue;
 
         const cleanSym = (m.symbol || '').replace(/\.(NS|BO)$/i, '').trim().toUpperCase();
-        const rawSec = (m.sector && m.sector !== 'Unknown' && m.sector !== 'Diversified & Other')
-          ? m.sector
-          : resolveCanonicalSector(m, m.name, m.symbol);
-        const sector = normalizeSector(rawSec);
+        const sector = resolveEquitySector({ meta: m, name: m.name, symbol: m.symbol });
         const mcapCategory = m.mcap_category || (m.market_cap ? (m.market_cap >= 500000 ? 'Mega Cap' : m.market_cap >= 85000 ? 'Large Cap' : m.market_cap >= 27500 ? 'Mid Cap' : m.market_cap >= 5000 ? 'Small Cap' : 'Micro Cap') : 'Small Cap');
 
         const series = histMap[m.symbol] || histMap[cleanSym] || histMap[`${cleanSym}.NS`] || histMap[`${cleanSym}.BO`] || {};
@@ -355,12 +366,9 @@ router.get('/reports/sector-cap-performance', authenticateToken, async (req, res
         const cleanSym = (h.symbol || '').replace(/\.(NS|BO)$/i, '').trim().toUpperCase();
         const metaRow = metaMap.get(cleanSym) || metaMap.get((h.symbol || '').toUpperCase()) || {};
 
-        const rawSec = (h.sector && h.sector !== 'Unknown' && h.sector !== 'US Equities' && h.sector !== 'General' && h.sector !== 'Diversified & Other')
-          ? h.sector
-          : (metaRow.sector && metaRow.sector !== 'Unknown' && metaRow.sector !== 'Diversified & Other')
-            ? metaRow.sector
-            : resolveCanonicalSector(metaRow, h.name, h.symbol);
-        const sector = normalizeSector(rawSec);
+        const sector = h.category_id === 'mutual_funds'
+          ? (h.sector || 'Mutual Funds')
+          : resolveEquitySector({ holdingSector: h.sector, meta: metaRow, name: h.name, symbol: h.symbol });
         const mcapCategory = (h.market_cap && h.market_cap !== 'Unknown')
           ? h.market_cap
           : (metaRow.mcap_category || (metaRow.market_cap ? (metaRow.market_cap >= 500000 ? 'Mega Cap' : metaRow.market_cap >= 85000 ? 'Large Cap' : metaRow.market_cap >= 27500 ? 'Mid Cap' : metaRow.market_cap >= 5000 ? 'Small Cap' : 'Micro Cap') : 'Small Cap'));

@@ -1472,8 +1472,8 @@ export default function ActionPlanModal({ isOpen, onClose }) {
                                 {sla.trancheStage || 'Core Position'}
                               </div>
                             </td>
-                            <td className="py-2.5 px-3 text-[var(--text-muted)] max-w-[130px] truncate font-sans text-[11px]" title={sla.name}>
-                              {sla.sector || 'Diversified'}
+                            <td className="py-2.5 px-3 text-[var(--text-muted)] font-sans text-[11px] whitespace-nowrap" title={sla.sector || 'Diversified Conglomerates'}>
+                              {sla.sector || 'Diversified Conglomerates'}
                             </td>
                             <td className="py-2.5 px-3 text-right font-mono font-bold text-[var(--text-primary)]">
                               {formatInr2(sla.cmp)}

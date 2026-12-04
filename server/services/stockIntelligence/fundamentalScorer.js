@@ -8,8 +8,8 @@ const isFiniteNumber = value => value !== null && value !== undefined && Number.
 const parseSeries = value => Array.isArray(value)
   ? value.map(Number).filter(Number.isFinite)
   : [];
-const isFinancialSector = fundamentals => /bank|financial|nbfc|insurance/i.test(
-  `${fundamentals?.sector || ''} ${fundamentals?.industry || ''}`
+const isFinancialSector = fundamentals => /bank|financial|nbfc|insurance|capital market|asset management|broking|exchange|depository|fintech|housing finance|microfinance|investment company/i.test(
+  `${fundamentals?.sector || ''} ${fundamentals?.industry || ''} ${fundamentals?.basicIndustry || ''}`
 );
 
 function latestQuarterIsFresh(label) {

@@ -424,7 +424,8 @@ export default function ReportsView({ summary, holdings, registerBackHandler }) 
         }
       } else {
         // Direct Stock / Bank / etc
-        const sec = normalizeSector(h.sector);
+        const isEquityHolding = h.category_id === 'in_stocks' || h.category_id === 'us_stocks';
+        const sec = (!isEquityHolding && !h.sector) ? 'Cash, Debt & Other' : normalizeSector(h.sector);
         if (!map[sec]) map[sec] = 0;
         if (!companyMap[sec]) companyMap[sec] = {};
         map[sec] += h.currentValueINR || 0;

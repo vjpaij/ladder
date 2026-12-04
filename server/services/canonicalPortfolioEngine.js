@@ -13,7 +13,7 @@ import { getHistoricalFxRate, getPersistedRate } from './fxRateStore.js';
 import { getHistoricalPricesMap } from './historicalPriceStore.js';
 import { computeHoldingValueINR } from './portfolioCalculator.js';
 import { getAssetSessionStatus, getTodayIST, isUsMarketOpen } from './marketCalendar.js';
-import { resolveCanonicalSector } from './stockIntelligence/buyAnalysisService.js';
+import { resolveEquitySector } from './stockIntelligence/buyAnalysisService.js';
 import { registerCacheInvalidator } from './cacheCoordinator.js';
 import { getEodLogs } from '../routes/calendar.js';
 
@@ -397,12 +397,12 @@ export async function computeCanonicalPortfolioSnapshot({ forceRefresh = false }
         const isEquity = h.category_id === 'in_stocks' || h.category_id === 'us_stocks';
         let finalSector = null;
         if (isEquity) {
-          const rawSector = (meta.sector && meta.sector !== 'Unknown')
-            ? meta.sector
-            : (h.sector && h.sector !== 'Unknown' && h.sector !== 'US Equities' && h.sector !== 'General')
-              ? h.sector
-              : resolveCanonicalSector(meta, h.name, h.symbol);
-          finalSector = (rawSector && rawSector !== 'Unknown') ? rawSector : null;
+          finalSector = resolveEquitySector({
+            holdingSector: h.sector,
+            meta,
+            name: h.name,
+            symbol: h.symbol
+          }) || null;
         }
         const finalMcap = resolveCanonicalMarketCap(meta, h);
 

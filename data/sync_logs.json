@@ -1,5 +1,60 @@
 [
   {
+    "id": "log_1796398328565_usqjw",
+    "jobType": "STOCK_ANALYSIS_EOD",
+    "jobName": "Daily Stock Analysis Audit (BOOT)",
+    "scheduledTime": "06:30 PM IST",
+    "runTime": "2026-12-04T15:32:08.564Z",
+    "status": "SUCCESS",
+    "durationMs": 3339,
+    "details": "Evaluated 49 active Indian equity holdings. 48 in Stage 2 Compounding, 0 technical trim, 0 on watch. Data integrity: 63.3% (18 anomalies). Recorded 0 state transition(s).",
+    "error": null
+  },
+  {
+    "id": "log_1796398205354_vks6g",
+    "jobType": "STOCK_ANALYSIS_EOD",
+    "jobName": "Daily Stock Analysis Audit (SECTOR_RECONCILIATION)",
+    "scheduledTime": "06:30 PM IST",
+    "runTime": "2026-12-04T15:30:05.353Z",
+    "status": "SUCCESS",
+    "durationMs": 3071,
+    "details": "Evaluated 49 active Indian equity holdings. 48 in Stage 2 Compounding, 0 technical trim, 0 on watch. Data integrity: 63.3% (18 anomalies). Recorded 0 state transition(s).",
+    "error": null
+  },
+  {
+    "id": "log_1796398165938_cqd3b",
+    "jobType": "STOCK_ANALYSIS_EOD",
+    "jobName": "Daily Stock Analysis Audit (BOOT)",
+    "scheduledTime": "06:30 PM IST",
+    "runTime": "2026-12-04T15:29:25.936Z",
+    "status": "SUCCESS",
+    "durationMs": 3496,
+    "details": "Evaluated 49 active Indian equity holdings. 48 in Stage 2 Compounding, 0 technical trim, 0 on watch. Data integrity: 63.3% (18 anomalies). Recorded 0 state transition(s).",
+    "error": null
+  },
+  {
+    "id": "log_1796398070878_rhufz",
+    "jobType": "STOCK_ANALYSIS_EOD",
+    "jobName": "Daily Stock Analysis Audit (BOOT)",
+    "scheduledTime": "06:30 PM IST",
+    "runTime": "2026-12-04T15:27:50.876Z",
+    "status": "SUCCESS",
+    "durationMs": 3186,
+    "details": "Evaluated 49 active Indian equity holdings. 48 in Stage 2 Compounding, 0 technical trim, 0 on watch. Data integrity: 63.3% (18 anomalies). Recorded 0 state transition(s).",
+    "error": null
+  },
+  {
+    "id": "log_1796397818511_qtfst",
+    "jobType": "STOCK_ANALYSIS_EOD",
+    "jobName": "Daily Stock Analysis Audit (BOOT)",
+    "scheduledTime": "06:30 PM IST",
+    "runTime": "2026-12-04T15:23:38.509Z",
+    "status": "SUCCESS",
+    "durationMs": 13158,
+    "details": "Evaluated 49 active Indian equity holdings. 48 in Stage 2 Compounding, 0 technical trim, 0 on watch. Data integrity: 63.3% (18 anomalies). Recorded 0 state transition(s).",
+    "error": null
+  },
+  {
     "id": "log_1796393903815_y07q9",
     "jobType": "STOCK_ANALYSIS_EOD",
     "jobName": "Daily Stock Analysis Audit (BOOT)",
@@ -5442,61 +5497,6 @@
     "status": "SUCCESS",
     "durationMs": 142,
     "details": "Evaluated 65 active Indian equity holdings. 0 in Stage 2 Compounding, 0 technical trim, 0 on watch. Data integrity: 100% (0 anomalies). Recorded 62 state transition(s).",
-    "error": null
-  },
-  {
-    "id": "log_1793892592829_78usk",
-    "jobType": "EOD_REBUILD",
-    "jobName": "EOD Valuation Rebuild (06:30 PM IST)",
-    "scheduledTime": "06:30 PM IST",
-    "runTime": "2026-11-05T15:29:52.829Z",
-    "status": "SUCCESS",
-    "durationMs": 80737,
-    "details": "Rebuilt portfolio EOD logs and synchronized historical valuations.",
-    "error": null
-  },
-  {
-    "id": "log_1793892569033_61cqt",
-    "jobType": "LOGIN_SYNC",
-    "jobName": "Webpage Login Asset Auto-Sync",
-    "scheduledTime": "On Webpage Login",
-    "runTime": "2026-11-05T15:29:29.033Z",
-    "status": "SUCCESS",
-    "durationMs": 47896,
-    "details": "Refreshed live quotes and NAVs across all asset classes (26 holdings updated).",
-    "error": null
-  },
-  {
-    "id": "log_1793892568986_93w7u",
-    "jobType": "LOGIN_SYNC",
-    "jobName": "Webpage Login Asset Auto-Sync",
-    "scheduledTime": "On Webpage Login",
-    "runTime": "2026-11-05T15:29:28.986Z",
-    "status": "SUCCESS",
-    "durationMs": 47852,
-    "details": "Refreshed live quotes and NAVs across all asset classes (26 holdings updated).",
-    "error": null
-  },
-  {
-    "id": "log_1793892539146_xo5zb",
-    "jobType": "LOGIN_SYNC",
-    "jobName": "Webpage Login Asset Auto-Sync",
-    "scheduledTime": "On Webpage Login",
-    "runTime": "2026-11-05T15:28:59.146Z",
-    "status": "SUCCESS",
-    "durationMs": 36728612,
-    "details": "Refreshed live quotes and NAVs across all asset classes (45 holdings updated).",
-    "error": null
-  },
-  {
-    "id": "log_1793892539108_3zdq7",
-    "jobType": "LOGIN_SYNC",
-    "jobName": "Webpage Login Asset Auto-Sync",
-    "scheduledTime": "On Webpage Login",
-    "runTime": "2026-11-05T15:28:59.108Z",
-    "status": "SUCCESS",
-    "durationMs": 36728573,
-    "details": "Refreshed live quotes and NAVs across all asset classes (29 holdings updated).",
     "error": null
   }
 ]

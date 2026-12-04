@@ -1,6 +1,53 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { resolveCanonicalSector } from '../../../src/components/reports/reportsConstants.js';
+
+function decodeHtmlEntities(str = '') {
+  return String(str)
+    .replace(/&amp;/gi, '&')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&#x27;|&#39;/gi, "'")
+    .replace(/&quot;/gi, '"')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Extracts official AMFI/NSE industry hierarchy links from Screener's Peers section.
+ */
+export function parseScreenerIndustryHierarchy(html = '') {
+  const result = { sector: null, broadIndustry: null, basicIndustry: null, industry: null };
+  if (!html || typeof html !== 'string') return result;
+
+  const peersBlockMatch = html.match(/<section[^>]*id=["']peers["'][\s\S]*?(?:<div[^>]*id=["']peers-table-placeholder["']|<\/section>)/i);
+  const block = peersBlockMatch ? peersBlockMatch[0] : html;
+  const linkMatches = [...block.matchAll(/<a\b([^>]*href=["'](\/market\/[^"']+)["'][^>]*)>([\s\S]*?)<\/a>/gi)];
+  if (linkMatches.length === 0) return result;
+
+  const nodes = linkMatches.map(m => {
+    const attrs = m[1] || '';
+    const href = m[2] || '';
+    const titleMatch = attrs.match(/title=["']([^"']+)["']/i);
+    const title = titleMatch ? decodeHtmlEntities(titleMatch[1]).toLowerCase() : '';
+    const label = decodeHtmlEntities(m[3].replace(/<[^>]+>/g, ''));
+    const depth = href.split('/').filter(Boolean).length;
+    return { title, label, depth };
+  }).filter(n => n.label);
+
+  if (nodes.length === 0) return result;
+  nodes.sort((a, b) => a.depth - b.depth);
+
+  const sectorNode = nodes.find(n => n.title === 'sector') || nodes[0];
+  const broadNode = nodes.find(n => n.title === 'broad industry' || n.title === 'broad sector') || (nodes.length >= 2 ? nodes[nodes.length - 2] : null);
+  const basicNode = nodes[nodes.length - 1];
+
+  result.sector = sectorNode?.label || null;
+  result.broadIndustry = broadNode?.label || null;
+  result.basicIndustry = basicNode?.label || null;
+  result.industry = result.basicIndustry || result.broadIndustry || result.sector;
+  return result;
+}
 
 const CACHE_DIR = path.join(process.cwd(), 'data', 'screener_cache');
 const BUNDLE_FILE = path.join(process.cwd(), 'data', 'screener_fundamentals_bundle.json.gz');
@@ -43,7 +90,16 @@ function getCachedFundamentals(sym) {
       const data = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
       const age = Date.now() - (data.fetchedAt ? new Date(data.fetchedAt).getTime() : 0);
       if (age < CACHE_TTL_MS && isFundamentalsCacheComplete(data)) {
-        return { ...data, fromCache: true };
+        const hasPoisonedLegacySector =
+          data.sector === 'Capital Goods & Heavy Engineering' &&
+          !data.basicIndustry &&
+          (!data.industry || data.industry === 'Diversified & Other');
+        const resolvedSector = resolveCanonicalSector(
+          hasPoisonedLegacySector ? { ...data, sector: undefined, industry: undefined } : data,
+          data.name || clean,
+          clean
+        );
+        return { ...data, sector: resolvedSector, fromCache: true };
       }
     } catch {
       // ignore parse error and re-fetch
@@ -349,14 +405,35 @@ export async function fetchCompanyFundamentals(symbol, { forceRefresh = false } 
       }
     }
 
+    const parsedHierarchy = parseScreenerIndustryHierarchy(html);
+    const metaIndustry = fallbackMeta.industry && fallbackMeta.industry !== 'Diversified & Other' ? fallbackMeta.industry : null;
+    const resolvedBasicIndustry = parsedHierarchy.basicIndustry || fallbackMeta.basicIndustry || metaIndustry || null;
+    const resolvedBroadIndustry = parsedHierarchy.broadIndustry || fallbackMeta.broadIndustry || parsedHierarchy.sector || null;
+    const resolvedIndustry = resolvedBasicIndustry || metaIndustry || resolvedBroadIndustry || null;
+    const metaSectorHint = (fallbackMeta.sector === 'Capital Goods & Heavy Engineering' && !resolvedBasicIndustry && !metaIndustry)
+      ? null
+      : fallbackMeta.sector;
+    const resolvedSector = resolveCanonicalSector(
+      {
+        basicIndustry: resolvedBasicIndustry,
+        industry: resolvedIndustry,
+        broadIndustry: resolvedBroadIndustry,
+        sector: parsedHierarchy.sector || metaSectorHint
+      },
+      match.name || clean,
+      clean
+    );
+
     const result = {
       status: 'AVAILABLE',
       source: 'Screener.in (Consolidated)',
       screenerUrl: `https://www.screener.in${match.url}`,
       symbol: clean,
       name: match.name || clean,
-      sector: fallbackMeta.sector || null,
-      industry: fallbackMeta.industry || null,
+      sector: resolvedSector,
+      industry: resolvedIndustry,
+      broadIndustry: resolvedBroadIndustry,
+      basicIndustry: resolvedBasicIndustry,
       marketCapCr: ratios['Market Cap'] || fallbackMeta.market_cap || null,
       peRatio: ratios['Stock P/E'] || null,
       rocePct: ratios['ROCE'] || null,
@@ -409,14 +486,24 @@ export async function fetchCompanyFundamentals(symbol, { forceRefresh = false } 
     const existingCache = getCachedFundamentals(clean);
     if (existingCache) return existingCache;
 
+    const fallbackIndustry = fallbackMeta.industry && fallbackMeta.industry !== 'Diversified & Other' ? fallbackMeta.industry : null;
+    const fallbackSectorHint = (fallbackMeta.sector === 'Capital Goods & Heavy Engineering' && !fallbackMeta.basicIndustry && !fallbackIndustry)
+      ? null
+      : fallbackMeta.sector;
+    const resolvedFallbackSector = resolveCanonicalSector(
+      { ...fallbackMeta, sector: fallbackSectorHint, industry: fallbackIndustry },
+      fallbackMeta.name || clean,
+      clean
+    );
+
     const fallback = {
       status: 'METADATA_FALLBACK',
       source: 'Internal Asset Metadata',
       screenerUrl: `https://www.screener.in/search/?q=${encodeURIComponent(clean)}`,
       symbol: clean,
       name: fallbackMeta.name || clean,
-      sector: fallbackMeta.sector || null,
-      industry: fallbackMeta.industry || null,
+      sector: resolvedFallbackSector,
+      industry: fallbackIndustry,
       marketCapCr: fallbackMeta.market_cap || null,
       peRatio: null,
       rocePct: null,
