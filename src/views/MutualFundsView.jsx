@@ -225,7 +225,7 @@ export default function MutualFundsView({ summary, holdings, onDeleteHolding, on
                       </span>
                       <span className="text-slate-600">•</span>
                       <span className={(Number(combinedTotals?.activeXirr) || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
-                        XIRR: {(Number(combinedTotals?.activeXirr) || 0) >= 0 ? '+' : ''}{(Number(combinedTotals?.activeXirr) || 0).toFixed(2)}%
+                        Active XIRR: {(Number(combinedTotals?.activeXirr) || 0) >= 0 ? '+' : ''}{(Number(combinedTotals?.activeXirr) || 0).toFixed(2)}%
                       </span>
                     </>
                   ) : (
@@ -237,7 +237,7 @@ export default function MutualFundsView({ summary, holdings, onDeleteHolding, on
                       </span>
                       <span className="text-slate-600">•</span>
                       <span className={(Number(combinedTotals?.closedXirr) || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
-                        XIRR: {(Number(combinedTotals?.closedXirr) || 0) >= 0 ? '+' : ''}{(Number(combinedTotals?.closedXirr) || 0).toFixed(2)}%
+                        Closed XIRR: {(Number(combinedTotals?.closedXirr) || 0) >= 0 ? '+' : ''}{(Number(combinedTotals?.closedXirr) || 0).toFixed(2)}%
                       </span>
                     </>
                   )}

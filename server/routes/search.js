@@ -14,6 +14,9 @@ import { processDueSips } from '../services/sipEngine.js';
 import { checkAndTriggerMissedEodRebuild } from '../services/eodSync.js';
 import { authenticateToken } from '../middleware/auth.js';
 import { logSyncEvent } from '../services/syncLogService.js';
+import { invalidateAllPortfolioCaches } from '../services/cacheCoordinator.js';
+
+let _loginSyncState = { active: false, lastCompletedAt: 0 };
 
 const router = express.Router();
 
@@ -236,17 +239,23 @@ router.post('/refresh-navs', authenticateToken, async (req, res) => {
   }
 });
 
+router.get('/refresh-prices/status', authenticateToken, (req, res) => {
+  res.json(_loginSyncState);
+});
+
 // Live Price Engine API Refresh
 router.post('/refresh-prices', authenticateToken, async (req, res) => {
   const startTime = Date.now();
   const isLogin = req.body?.trigger === 'LOGIN' || req.query?.trigger === 'LOGIN';
 
   if (isLogin) {
+    _loginSyncState = { ..._loginSyncState, active: true };
     // Fast-path: Return immediately so login and dashboard render are 100% unblocked (0ms latency)
     res.json({
       success: true,
       message: 'Background login asset auto-sync initiated',
-      queued: true
+      queued: true,
+      startedAt: startTime
     });
 
     // Execute background quote refresh and missed EOD checks asynchronously without blocking client
@@ -259,12 +268,13 @@ router.post('/refresh-prices', authenticateToken, async (req, res) => {
           missedEodStatus = await checkAndTriggerMissedEodRebuild({ waitForCompletion: false });
         } catch (_) {}
 
-        // Invalidate server-side caches so next poll picks up newly refreshed prices
-        invalidateSummaryCache();
-        invalidateHoldingsResponseCache();
-        invalidateTxDatesCache();
-        invalidateCalendarValuationCache();
-        invalidateBuyCache();
+        // Invalidate all server-side caches so next poll picks up newly refreshed prices
+        invalidateAllPortfolioCaches({
+          includeTransactions: true,
+          includeBuyAnalysis: true,
+          includeStockIntelligence: true,
+          includeBenchmark: true
+        });
 
         const durationMs = Date.now() - startTime;
         logSyncEvent({
@@ -278,6 +288,8 @@ router.post('/refresh-prices', authenticateToken, async (req, res) => {
         });
       } catch (bgErr) {
         console.warn('[RefreshPrices:LoginBackground] Warning:', bgErr.message);
+      } finally {
+        _loginSyncState = { active: false, lastCompletedAt: Date.now() };
       }
     });
     return;
@@ -372,13 +384,13 @@ router.post('/refresh-prices', authenticateToken, async (req, res) => {
       console.warn('[RefreshPrices NPS Status Warning]:', npsErr.message);
     }
 
-    // Invalidate server-side caches so next poll gets fresh data
-    invalidateSummaryCache();
-    invalidateHoldingsResponseCache();
-    invalidateTxDatesCache();
-    invalidateCalendarValuationCache();
-    invalidateBuyCache();
-    invalidateStockIntelligenceCache();
+    // Invalidate all server-side caches so next poll gets fresh data
+    invalidateAllPortfolioCaches({
+      includeTransactions: true,
+      includeBuyAnalysis: true,
+      includeStockIntelligence: true,
+      includeBenchmark: true
+    });
     res.json({ success: true, ...result, missedEodStatus, npsStatus });
   } catch (err) {
     const durationMs = Date.now() - startTime;

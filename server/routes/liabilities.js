@@ -4,6 +4,7 @@ import { supabase } from '../supabaseClient.js';
 import { authenticateToken } from '../middleware/auth.js';
 import { getLoanAmortizationData, addLoanAmortizationEntry, updateLoanAmortizationEntry, deleteLoanAmortizationEntry } from '../services/loanEngine.js';
 import { triggerEodRebuildIfPastDate } from '../services/eodSync.js';
+import { invalidateAllPortfolioCaches } from '../services/cacheCoordinator.js';
 
 const router = express.Router();
 
@@ -35,6 +36,7 @@ router.post('/liabilities', authenticateToken, async (req, res) => {
       due_day: Number(due_day || 5)
     });
 
+    invalidateAllPortfolioCaches({ includeTransactions: true, includeStockIntelligence: false, includeBenchmark: true });
     res.json({ success: true });
   } catch (err) {
     console.error('[Post Liabilities Error]:', err);
@@ -58,6 +60,7 @@ router.put('/liabilities/:id', authenticateToken, async (req, res) => {
     if (total_principal !== undefined) updates.total_principal = Number(total_principal);
 
     await db.update('liabilities', id, updates);
+    invalidateAllPortfolioCaches({ includeTransactions: true, includeStockIntelligence: false, includeBenchmark: true });
     res.json({ success: true });
   } catch (err) {
     console.error('[Put Liabilities Error]:', err);
@@ -86,6 +89,7 @@ router.delete('/liabilities/:id', authenticateToken, async (req, res) => {
     if (liabErr) throw new Error(liabErr.message);
     db.removeFromCache('liabilities', id);
 
+    invalidateAllPortfolioCaches({ includeTransactions: true, includeStockIntelligence: false, includeBenchmark: true });
     res.json({ success: true, message: 'Liability and associated records deleted successfully.' });
   } catch (err) {
     console.error('[Delete Liability Error]:', err.message);

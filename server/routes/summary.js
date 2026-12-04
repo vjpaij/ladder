@@ -12,6 +12,9 @@ import { computeHoldingValueINR, computePortfolioValuation } from '../services/p
 import { getTodayIST, getYesterdayIST, isAnyMarketOpen, isIndianMarketOpen, isUsMarketOpen, isTradingDay, getAssetSessionStatus } from '../services/marketCalendar.js';
 import { checkAndTriggerMissedEodRebuild } from '../services/eodSync.js';
 import { authenticateToken } from '../middleware/auth.js';
+import { computeCanonicalPortfolioSnapshot } from '../services/canonicalPortfolioEngine.js';
+import { registerCacheInvalidator } from '../services/cacheCoordinator.js';
+import { formatCleanQuoteDate } from '../services/priceEngine.js';
 
 const router = express.Router();
 
@@ -31,13 +34,15 @@ const DISPLAY_NAMES = {
 let _summaryCache = null;
 let _summaryCacheExpiry = 0;
 let _summaryInFlightPromise = null;
-const SUMMARY_CACHE_TTL_MS = 5 * 60 * 1000;
+const SUMMARY_CACHE_TTL_MS = 60 * 1000;
 
 export function invalidateSummaryCache() {
   _summaryCache = null;
   _summaryCacheExpiry = 0;
   _summaryInFlightPromise = null;
 }
+
+registerCacheInvalidator('summary', invalidateSummaryCache);
 
 export async function computeSummaryPayload(options = {}) {
   const forceRefresh = options.forceRefresh === true;
@@ -51,35 +56,31 @@ export async function computeSummaryPayload(options = {}) {
 
   _summaryInFlightPromise = (async () => {
     try {
-      const fxRate = await fetchFxRate();
-
-    const holdings = await db.select('holdings');
-    const categories = await db.select('categories');
-    const liabilities = await db.select('liabilities');
+      const snapshot = await computeCanonicalPortfolioSnapshot({ forceRefresh });
+      const {
+        formattedHoldings,
+        rawHoldings: holdings,
+        categories,
+        liabilities,
+        transactions: txs,
+        dividends,
+        fxRate,
+        effectiveUsFx,
+        canonicalPriceMap,
+        eodLogs
+      } = snapshot;
 
     const catMap = {};
     categories.forEach(c => catMap[c.id] = c);
     const holdingById = new Map((holdings || []).map(h => [String(h.id), h]));
+    const formattedById = new Map((formattedHoldings || []).map(h => [String(h.id), h]));
 
     let totalInvestedINR = 0;
     let totalInvestedUSD = 0;   // raw USD invested (for correct USD display)
     let totalRealizedPnlINR = 0;
     let totalRealizedPnlUSD = 0;
 
-    // Compute exact weighted transaction FX rates for US stocks for invested amount (using in-memory paginated cache)
-    const txs = await db.select('transactions');
-    const usFxMap = {};
-    (txs || []).filter(t => t.currency === 'USD' && t.type === 'BUY').forEach(t => {
-      const key = t.holding_id || t.symbol;
-      if (!usFxMap[key]) usFxMap[key] = { totalUSD: 0, totalINR: 0 };
-      const amt = Number(t.total_amount) || 0;
-      const rate = Number(t.fx_rate) || getHistoricalFxRate(t.date) || getPersistedRate('USD_INR') || 1.0;
-      usFxMap[key].totalUSD += amt;
-      usFxMap[key].totalINR += amt * rate;
-    });
-
     // Fetch dividends — use correct field: amount_inr (not total_amount)
-    const dividends = await db.select('dividends');
     const divMap = {}; // holding_id -> total dividends INR
     const divCashflows = [];
     dividends.forEach(d => {
@@ -95,47 +96,52 @@ export async function computeSummaryPayload(options = {}) {
     const usStocksStatus = getAssetSessionStatus('us_stocks', todayStr);
     const inStocksStatus = getAssetSessionStatus('in_stocks', todayStr);
     const todayTxs = txs.filter(t => t.date === todayStr);
-    const { livePriceMap, effectiveUsFx } = buildCanonicalLivePriceMap({
-      holdings,
-      transactions: txs,
-      liabilities,
-      todayStr,
-      fxRate,
-      pastEodLogs: _getCalendarEodLogs()
-    });
 
-    const valuation = computePortfolioValuation(holdings, liabilities, livePriceMap, effectiveUsFx);
-    const totalAssetsINR = valuation.totalAssets ?? valuation.total_assets;
+    const valuation = computePortfolioValuation(holdings, liabilities, canonicalPriceMap, effectiveUsFx);
+
+    // Derive exact category totals from canonical formattedHoldings so /api/summary and /api/holdings match to the cent
+    const formattedCatCurrent = {};
+    const formattedCatInvested = {};
+    formattedHoldings.forEach(h => {
+      const isBalanceAsset = h.category_id === 'bank' || h.category_id === 'epf';
+      const isActive = (Number(h.quantity) || 0) > 0 || isBalanceAsset;
+
+      const realTotal = Number(h.realized_pnl_total ?? h.realized_pnl) || 0;
+      if (h.currency === 'USD') {
+        totalRealizedPnlUSD += realTotal;
+        totalRealizedPnlINR += (realTotal * effectiveUsFx);
+      } else {
+        totalRealizedPnlINR += realTotal;
+        totalRealizedPnlUSD += (fxRate > 0 ? realTotal / fxRate : 0);
+      }
+
+      if (!isActive) return;
+
+      formattedCatCurrent[h.category_id] = Number(((formattedCatCurrent[h.category_id] || 0) + (Number(h.currentValueINR) || 0)).toFixed(2));
+      if (!isBalanceAsset) {
+        const invINR = Number(h.investedValueINR) || 0;
+        formattedCatInvested[h.category_id] = Number(((formattedCatInvested[h.category_id] || 0) + invINR).toFixed(2));
+        totalInvestedINR += invINR;
+        if (h.currency === 'USD') {
+          totalInvestedUSD += Number(h.investedValueUSD) || 0;
+        }
+      }
+    });
+    totalInvestedINR = Number(totalInvestedINR.toFixed(2));
+    totalInvestedUSD = Number(totalInvestedUSD.toFixed(2));
+
+    const totalAssetsINR = Number((
+      (formattedCatCurrent['in_stocks'] ?? valuation.indian_stocks ?? 0) +
+      (formattedCatCurrent['us_stocks'] ?? valuation.us_stocks ?? 0) +
+      (formattedCatCurrent['mutual_funds'] ?? valuation.mutual_funds ?? 0) +
+      (formattedCatCurrent['nps'] ?? valuation.nps ?? 0) +
+      (formattedCatCurrent['bank'] ?? valuation.savings ?? 0) +
+      (formattedCatCurrent['epf'] ?? valuation.epf ?? 0)
+    ).toFixed(2));
     const totalLiabilitiesINR = valuation.totalLiabilities ?? valuation.debt ?? 0;
-    const netWorthINR = valuation.netWorth ?? valuation.total_wealth;
+    const netWorthINR = Number((totalAssetsINR - totalLiabilitiesINR).toFixed(2));
 
-    holdings.forEach(h => {
-      // Realized P&L — sum across ALL holdings (including closed) which already strictly includes dividends
-      const pnl = Number(h.realized_pnl) || 0;
-      if (h.currency === 'USD') {
-        totalRealizedPnlUSD += pnl;
-        totalRealizedPnlINR += (pnl * fxRate);
-      } else {
-        totalRealizedPnlINR += pnl;
-        totalRealizedPnlUSD += (pnl / fxRate);
-      }
-
-      // Active holdings only for invested computation
-      if ((Number(h.quantity) || 0) <= 0) return;
-
-      if (h.currency === 'USD') {
-        const m = usFxMap[h.id] || usFxMap[h.symbol];
-        const txRate = (m && m.totalUSD > 0) ? (m.totalINR / m.totalUSD) : fxRate;
-        const investedUSD = (Number(h.quantity) || 0) * (Number(h.avg_buy_price) || 0);
-        totalInvestedUSD += investedUSD;
-        totalInvestedINR += investedUSD * txRate;
-      } else {
-        const investedVal = (Number(h.quantity) || 0) * (Number(h.avg_buy_price) || 0);
-        totalInvestedINR += investedVal;
-      }
-    });
-
-    const totalGainINR = totalAssetsINR - totalInvestedINR;
+    const totalGainINR = Number((totalAssetsINR - totalInvestedINR).toFixed(2));
     const absoluteReturnPct = calculateAbsoluteReturn(totalInvestedINR, totalAssetsINR);
 
     // -------------------------------------------------------------
@@ -160,32 +166,22 @@ export async function computeSummaryPayload(options = {}) {
       };
     });
 
-    // 1. Group Holdings data by category
-    holdings.forEach(h => {
+    // 1. Group Holdings data by category using the exact canonical formattedHoldings
+    formattedHoldings.forEach(h => {
       const cat = categoryMetricsMap[h.category_id];
       if (!cat) return;
 
-      // Realized (capital gain + dividends) for this holding
-      const pnl = (Number(h.realized_pnl) || 0) * (h.currency === 'USD' ? effectiveUsFx : 1.0);
-      cat.realizedINR += pnl;
+      // Realized (capital gain + dividends) in INR
+      const realTotal = Number(h.realized_pnl_total ?? h.realized_pnl) || 0;
+      const pnlINR = h.currency === 'USD' ? (realTotal * effectiveUsFx) : realTotal;
+      cat.realizedINR = Number((cat.realizedINR + pnlINR).toFixed(2));
 
-      // Unit-based portfolios include active positions only. Balance-based
-      // assets (bank and EPF) remain assets even when their synthetic unit
-      // quantity is zero.
       const isBalanceAsset = h.category_id === 'bank' || h.category_id === 'epf';
       if ((Number(h.quantity) || 0) > 0 || isBalanceAsset) {
-        const liveRate = h.currency === 'USD' ? effectiveUsFx : 1.0;
-        const currentPriceNum = livePriceMap[h.symbol] ?? Number(h.current_price) ?? 0;
-        const currentVal = computeHoldingValueINR(h, currentPriceNum, liveRate);
-
-        let txRate = 1.0;
-        if (h.currency === 'USD') {
-          const m = usFxMap[h.id] || usFxMap[h.symbol];
-          txRate = (m && m.totalUSD > 0) ? (m.totalINR / m.totalUSD) : (getHistoricalFxRate(h.created_at) || fxRate);
-        }
+        const currentVal = Number(h.currentValueINR) || 0;
         cat.currentINR = Number((cat.currentINR + currentVal).toFixed(2));
         if (!isBalanceAsset) {
-          const investedVal = Number(((Number(h.quantity) || 0) * (Number(h.avg_buy_price) || 0) * txRate).toFixed(2));
+          const investedVal = Number(h.investedValueINR) || 0;
           cat.investedINR = Number((cat.investedINR + investedVal).toFixed(2));
           cat.unrealizedINR = Number((cat.unrealizedINR + (currentVal - investedVal)).toFixed(2));
         }
@@ -340,14 +336,12 @@ export async function computeSummaryPayload(options = {}) {
             flows.push({ date: buyDate, amount: -cost });
           }
           hDivs.forEach(d => flows.push({ date: d.ex_date || d.payment_date, amount: Number(d.amount_inr || 0) }));
-          const rate = h.currency === 'USD' ? fxRate : 1.0;
-          const liveQuote = liveQuoteCache.get(h.symbol);
-          const curPrice = resolveHoldingPrice(h, liveQuote);
-          const curVal = Number(h.quantity) * curPrice * rate;
+          const fh = formattedById.get(String(h.id));
+          const curVal = fh ? Number(fh.currentValueINR || 0) : Number(h.quantity) * resolveHoldingPrice(h, liveQuoteCache.get(h.symbol)) * (h.currency === 'USD' ? effectiveUsFx : 1.0);
           flows.push({ date: new Date().toISOString().split('T')[0], amount: curVal });
 
           const xirr = calculateXirr(flows);
-          const cost = Number(h.quantity) * Number(h.avg_buy_price) * rate;
+          const cost = fh ? Number(fh.investedValueINR || 0) : Number(h.quantity) * Number(h.avg_buy_price) * (h.currency === 'USD' ? effectiveUsFx : 1.0);
           activeCost += cost;
           activeWeightedXirr += (xirr * cost);
         });
@@ -356,11 +350,14 @@ export async function computeSummaryPayload(options = {}) {
         // Calculate Closed XIRR
         let closedCost = 0, closedWeightedXirr = 0;
         closedHoldings.forEach(h => {
+          const fh = formattedById.get(String(h.id));
           const soldQty = Number(h.sell_qty) || Number(h.buy_qty) || 0;
-          const avgBuy = Number(h.avg_buy_price) || 0;
+          const avgBuy = Number(fh?.consolidated_avg_buy_price ?? h.avg_buy_price) || 0;
           const rate = h.currency === 'USD' ? (getHistoricalFxRate(h.created_at) || fxRate) : 1.0;
-          const cost = soldQty > 0 ? (soldQty * avgBuy * rate) : ((Number(h.invested_amount) || 0) * rate);
-          const pnl = (Number(h.realized_pnl) || 0) * (h.currency === 'USD' ? fxRate : 1.0);
+          const cost = soldQty > 0 ? (soldQty * avgBuy * (h.currency === 'USD' ? 1 : 1)) : ((Number(h.invested_amount) || 0) * rate);
+          const pnl = fh
+            ? (Number(fh.realized_pnl_total ?? fh.realized_pnl) || 0) * (h.currency === 'USD' ? effectiveUsFx : 1.0)
+            : (Number(h.realized_pnl) || 0) * (h.currency === 'USD' ? fxRate : 1.0);
           const proceeds = cost + pnl;
 
           const hTxs = txsByHoldingId.get(String(h.id)) || [];
@@ -396,8 +393,7 @@ export async function computeSummaryPayload(options = {}) {
 
         const totalCategoryCost = activeCost + closedCost;
         const combinedXirrPct = totalCategoryCost > 0 ? Number(((activeWeightedXirr + closedWeightedXirr) / totalCategoryCost).toFixed(2)) : activeXirrPct;
-        const canonicalVal = valuation.categoryTotals?.[c.id] ?? valuation.breakdown?.[c.id];
-        const finalCurrentINR = canonicalVal !== undefined ? Number(canonicalVal.toFixed(2)) : Number(c.currentINR.toFixed(2));
+        const finalCurrentINR = c.currentINR;
         const finalUnrealizedINR = Number((finalCurrentINR - c.investedINR).toFixed(2));
 
         return {
@@ -512,12 +508,12 @@ export async function computeSummaryPayload(options = {}) {
     // for historical charts and day-over-day comparison; carrying it forward
     // here can make the dashboard disagree with current holdings after a
     // restore, a NAV update, or an account balance change.
-    let resolvedInStocks = Number((valuation.indian_stocks || 0).toFixed(2));
-    let resolvedUsStocks = Number((valuation.us_stocks || 0).toFixed(2));
-    let resolvedMf = Number((valuation.mutual_funds || 0).toFixed(2));
-    let resolvedNps = Number((valuation.nps || 0).toFixed(2));
-    let resolvedSavings = Number((valuation.savings || 0).toFixed(2));
-    let resolvedEpf = Number((valuation.epf || 0).toFixed(2));
+    let resolvedInStocks = Number((formattedCatCurrent['in_stocks'] ?? valuation.indian_stocks ?? 0).toFixed(2));
+    let resolvedUsStocks = Number((formattedCatCurrent['us_stocks'] ?? valuation.us_stocks ?? 0).toFixed(2));
+    let resolvedMf = Number((formattedCatCurrent['mutual_funds'] ?? valuation.mutual_funds ?? 0).toFixed(2));
+    let resolvedNps = Number((formattedCatCurrent['nps'] ?? valuation.nps ?? 0).toFixed(2));
+    let resolvedSavings = Number((formattedCatCurrent['bank'] ?? valuation.savings ?? 0).toFixed(2));
+    let resolvedEpf = Number((formattedCatCurrent['epf'] ?? valuation.epf ?? 0).toFixed(2));
     let resolvedLoan = Number((valuation.loan || yesterdayLog?.loan || 0).toFixed(2));
     let resolvedCredits = Number((valuation.credits || yesterdayLog?.credits || 0).toFixed(2));
     let resolvedDebt = Number((valuation.debt || (resolvedLoan + resolvedCredits)).toFixed(2));
@@ -525,7 +521,7 @@ export async function computeSummaryPayload(options = {}) {
     // When Indian market is closed/inactive and no Indian trades occurred today,
     // carry forward yesterday's finalized close to prevent phantom price drift.
     const hasInTxToday = todayTxs.some(t => {
-      const h = holdings.find(x => x.id === t.holding_id);
+      const h = holdingById.get(String(t.holding_id));
       return h && (h.category_id === 'in_stocks' || h.category_id === 'indian_stocks');
     });
     const isInTrading = Boolean((inStocksStatus.status === 'MARKET_OPEN' || inStocksStatus.status === 'POST_MARKET' || isIndianMarketOpen()) && inStocksStatus.isTradingDay);
@@ -535,7 +531,7 @@ export async function computeSummaryPayload(options = {}) {
 
     // When US market is closed and no US trades occurred today, align US stock valuation with yesterday's finalized close
     const hasUsTxToday = todayTxs.some(t => {
-      const h = holdings.find(x => x.id === t.holding_id);
+      const h = holdingById.get(String(t.holding_id));
       return h && h.category_id === 'us_stocks';
     });
     const isUsTrading = Boolean((usStocksStatus.status === 'MARKET_OPEN' || usStocksStatus.status === 'POST_MARKET' || isUsMarketOpen()) && usStocksStatus.isTradingDay);
@@ -543,68 +539,15 @@ export async function computeSummaryPayload(options = {}) {
       resolvedUsStocks = yesterdayLog.us_stocks;
     }
 
-    // Mutual funds and NPS NAVs are published once daily at night (AMFI after 21:00 IST).
-    // Bank savings and EPF are ledger-based. During intraday trading, unless a transaction
-    // occurred today in that category, their valuation strictly carries forward yesterday's finalized close.
-    const hasMfTxToday = todayTxs.some(t => {
-      const h = holdings.find(x => x.id === t.holding_id);
-      return h && h.category_id === 'mutual_funds';
-    });
-    if (!hasMfTxToday && yesterdayLog && yesterdayLog.mutual_funds !== undefined) {
-      resolvedMf = yesterdayLog.mutual_funds;
-    }
-
-    const hasNpsTxToday = todayTxs.some(t => {
-      const h = holdings.find(x => x.id === t.holding_id);
-      return h && h.category_id === 'nps';
-    });
-    if (!hasNpsTxToday && yesterdayLog && yesterdayLog.nps !== undefined) {
-      resolvedNps = yesterdayLog.nps;
-    }
-
-    const hasSavingsTxToday = todayTxs.some(t => {
-      const h = holdings.find(x => x.id === t.holding_id);
-      return h && h.category_id === 'bank';
-    });
-    if (!hasSavingsTxToday && yesterdayLog && yesterdayLog.savings !== undefined) {
-      resolvedSavings = yesterdayLog.savings;
-    }
-
-    const hasEpfTxToday = todayTxs.some(t => {
-      const h = holdings.find(x => x.id === t.holding_id);
-      return h && h.category_id === 'epf';
-    });
-    if (!hasEpfTxToday && yesterdayLog && yesterdayLog.epf !== undefined) {
-      resolvedEpf = yesterdayLog.epf;
-    }
-
-    // Liabilities (loans and credit cards) are ledger-based and only change on transaction execution.
-    // If no transaction occurred today in that liability, strictly carry forward yesterday's balance.
-    const hasLoanTxToday = todayTxs.some(t => {
-      if (!t.liability_id) return false;
-      const l = (liabilities || []).find(x => x.id === t.liability_id);
-      return l && (l.category_id === 'loans' || (l.name || '').toLowerCase().includes('loan'));
-    });
-    if (!hasLoanTxToday && yesterdayLog && yesterdayLog.loan !== undefined) {
-      resolvedLoan = yesterdayLog.loan;
-    }
-
-    const hasCreditTxToday = todayTxs.some(t => {
-      if (!t.liability_id) return false;
-      const l = (liabilities || []).find(x => x.id === t.liability_id);
-      return l && (l.category_id === 'credit_cards' || (l.name || '').toLowerCase().includes('card'));
-    });
-    if (!hasCreditTxToday && yesterdayLog && yesterdayLog.credits !== undefined) {
-      resolvedCredits = yesterdayLog.credits;
-    }
+    // Mutual funds, NPS, Bank savings, and EPF reflect live canonical holdings/ledger balances on active days.
+    // On non-trading days with zero portfolio activity, all categories strictly carry forward yesterday's close below.
+    const anyMarketTrading = Boolean(isInTrading || isUsTrading);
+    const hasAnyTxToday = todayTxs.length > 0;
 
     resolvedDebt = Number((resolvedLoan + resolvedCredits).toFixed(2));
 
     let finalTotalAssetsINR = Number((resolvedInStocks + resolvedUsStocks + resolvedMf + resolvedNps + resolvedSavings + resolvedEpf).toFixed(2));
     let finalNetWorthINR = Number((finalTotalAssetsINR - resolvedDebt).toFixed(2));
-
-    const anyMarketTrading = Boolean(isInTrading || isUsTrading);
-    const hasAnyTxToday = todayTxs.length > 0;
 
     let dayPnlINR = Number((finalNetWorthINR - yesterdayWealth).toFixed(2));
     let dayPnlPct = yesterdayWealth > 0 ? Number(((dayPnlINR / yesterdayWealth) * 100).toFixed(2)) : 0;
@@ -629,7 +572,7 @@ export async function computeSummaryPayload(options = {}) {
       dayPnlPct = 0;
     }
 
-    // Synchronize categoryMetrics currentINR so Category Breakdowns match finalTotalAssetsINR with 1-to-1 cent precision
+    // Synchronize categoryMetrics currentINR, unrealizedINR, and absoluteReturnPct so Category Breakdowns match 1-to-1
     const categoryOverrides = {
       'in_stocks': resolvedInStocks,
       'us_stocks': resolvedUsStocks,
@@ -640,7 +583,9 @@ export async function computeSummaryPayload(options = {}) {
     };
     categoryMetrics.forEach(c => {
       if (categoryOverrides[c.id] !== undefined) {
-        c.currentINR = categoryOverrides[c.id];
+        c.currentINR = Number(categoryOverrides[c.id].toFixed(2));
+        c.unrealizedINR = Number((c.currentINR - c.investedINR).toFixed(2));
+        c.absoluteReturnPct = calculateAbsoluteReturn(c.investedINR, c.currentINR);
       }
     });
 

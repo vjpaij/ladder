@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
+import zlib from 'node:zlib';
 import { fork } from 'child_process';
 
 // Global resilience handlers to prevent unexpected daemon exits
@@ -62,6 +63,7 @@ import stockLogosRouter from './routes/stockLogos.js';
 import tradingJournalRouter from './routes/tradingJournal.js';
 import { logSyncEvent } from './services/syncLogService.js';
 import { uploadStockIntelligenceSnapshotsToCloud, restoreStockIntelligenceSnapshotsFromCloud } from './services/stockIntelligence/repository.js';
+import { invalidateAllPortfolioCaches } from './services/cacheCoordinator.js';
 
 // Re-export background EOD rebuild helper for backward compatibility
 export { triggerEodRebuildIfPastDate };
@@ -94,6 +96,40 @@ app.use(cors({
 }));
 app.use(express.json());
 
+// Non-blocking HTTP Gzip compression for JSON/text responses >= 1 KB
+app.use((req, res, next) => {
+  const acceptEnc = String(req.headers['accept-encoding'] || '');
+  if (!acceptEnc.includes('gzip')) return next();
+
+  const origSend = res.send.bind(res);
+  res.send = (body) => {
+    if (res.headersSent || res.getHeader('Content-Encoding')) {
+      return origSend(body);
+    }
+    const buf = Buffer.isBuffer(body)
+      ? body
+      : (typeof body === 'string' ? Buffer.from(body, 'utf8') : null);
+    if (!buf || buf.length < 1024) {
+      return origSend(body);
+    }
+    const contentType = String(res.getHeader('Content-Type') || '');
+    if (contentType && !/(json|text|javascript|xml|svg)/i.test(contentType)) {
+      return origSend(body);
+    }
+    zlib.gzip(buf, { level: 6 }, (err, compressed) => {
+      if (err || res.headersSent) {
+        return origSend(body);
+      }
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.removeHeader('Content-Length');
+      return origSend(compressed);
+    });
+    return res;
+  };
+  next();
+});
+
 // Keep derived dashboard/calendar caches coherent after successful domain
 // writes, regardless of which CRUD route handled the mutation.
 app.use('/api', (req, res, next) => {
@@ -103,14 +139,16 @@ app.use('/api', (req, res, next) => {
   res.setHeader('Expires', '0');
 
   const mutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method);
-  const domainWrite = /^\/(transactions|holdings|liabilities|dividends|sips|refresh-prices|database)(\/|$)/.test(req.path);
+  const domainWrite = /^\/(transactions|holdings|holding|add-investment|liabilities|dividends|sips|refresh-prices|refresh-navs|self-heal|database|cloud-backups|loan)(\/|$)/.test(req.path);
   if (mutating && domainWrite) {
     res.on('finish', () => {
       if (res.statusCode >= 200 && res.statusCode < 400) {
-        invalidateSummaryCache();
-        invalidateTxDatesCache();
-        invalidateBuyCache();
-        invalidateHoldingsResponseCache();
+        invalidateAllPortfolioCaches({
+          includeTransactions: true,
+          includeBuyAnalysis: true,
+          includeStockIntelligence: true,
+          includeBenchmark: true
+        });
       }
     });
   }

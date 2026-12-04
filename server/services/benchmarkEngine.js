@@ -4,6 +4,7 @@ import { fileURLToPath } from 'url';
 import { supabase } from '../supabaseClient.js';
 import db from '../db.js';
 import { getPersistedRate } from './fxRateStore.js';
+import { registerCacheInvalidator } from './cacheCoordinator.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -35,6 +36,8 @@ export function invalidateBenchmarkCache() {
   indexHistoryCache = null;
   indexSortedDates = null;
 }
+
+registerCacheInvalidator('benchmark', invalidateBenchmarkCache);
 
 // -----------------------------------------------------------------------------
 // Lazy loaders for static / semi-static files

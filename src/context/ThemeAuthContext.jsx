@@ -135,10 +135,25 @@ export function ThemeAuthProvider({ children }) {
     setPromptState(null);
   };
 
+  const clearPortfolioClientCaches = () => {
+    const cacheKeys = [
+      'ladder_cache_summary',
+      'ladder_cache_holdings',
+      'ladder_cache_liabilities',
+      'ladder_action_plan_cache'
+    ];
+    for (const key of cacheKeys) {
+      try { localStorage.removeItem(key); } catch {}
+      try { sessionStorage.removeItem(key); } catch {}
+    }
+  };
+
   const logout = useCallback((reason) => {
     localStorage.removeItem('ladder_token');
     localStorage.removeItem('ladder_user');
     localStorage.removeItem('ladder_last_activity');
+    clearPortfolioClientCaches();
+    try { sessionStorage.removeItem('ladder_fresh_login'); } catch {}
     delete axios.defaults.headers.common.Authorization;
     setToken(null);
     setUser(null);
@@ -148,6 +163,8 @@ export function ThemeAuthProvider({ children }) {
   }, []);
 
   const login = (newToken, userData) => {
+    clearPortfolioClientCaches();
+    try { sessionStorage.setItem('ladder_fresh_login', '1'); } catch {}
     localStorage.setItem('ladder_token', newToken);
     localStorage.setItem('ladder_user', JSON.stringify(userData));
     localStorage.setItem('ladder_last_activity', String(Date.now()));

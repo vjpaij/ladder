@@ -4,11 +4,12 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import db from '../db.js';
 import { supabase } from '../supabaseClient.js';
-import { fetchFxRate, liveQuoteCache, resolveHoldingPrice, buildCanonicalLivePriceMap } from '../services/priceEngine.js';
+import { fetchFxRate, liveQuoteCache, resolveHoldingPrice, buildCanonicalLivePriceMap, formatCleanQuoteDate } from '../services/priceEngine.js';
 import { computePortfolioValuation } from '../services/portfolioCalculator.js';
 import { getHolidaysForYear, isTradingDay, getLastTradingDay, getNextTradingDay, getTodayIST, getYesterdayIST, isAnyMarketOpen, isIndianMarketOpen, isUsMarketOpen, getAssetSessionStatus, isAssetTradingDay, getSpecialTradingSession } from '../services/marketCalendar.js';
 import { checkAndTriggerMissedEodRebuild } from '../services/eodSync.js';
 import { authenticateToken } from '../middleware/auth.js';
+import { registerCacheInvalidator } from '../services/cacheCoordinator.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -60,22 +61,45 @@ let _txDatesCache = null;
 let _txDatesCacheExpiry = 0;
 const TX_DATES_TTL_MS = 5 * 60_000;
 
+let _dailyPnlResponseCache = new Map();
+const DAILY_PNL_RESPONSE_TTL_MS = 60_000;
+
+export function invalidateDailyPnlResponseCache() {
+  _dailyPnlResponseCache.clear();
+}
+
 export function invalidateTxDatesCache() {
   _txDatesCache = null;
   _txDatesCacheExpiry = 0;
   _todayValCache = null;
   _todayValCacheExpiry = 0;
+  _dailyPnlResponseCache.clear();
 }
 
 export function invalidateCalendarValuationCache() {
   _todayValCache = null;
   _todayValCacheExpiry = 0;
+  _dailyPnlResponseCache.clear();
 }
+
+registerCacheInvalidator('txDates', invalidateTxDatesCache);
+registerCacheInvalidator('calendarValuation', invalidateCalendarValuationCache);
+registerCacheInvalidator('dailyPnl', invalidateDailyPnlResponseCache);
 
 router.get('/daily-pnl', authenticateToken, async (req, res) => {
   try {
-    const { startDate, endDate, range, forceRefresh: forceRefreshParam } = req.query;
+    const { startDate, endDate, range, forceRefresh: forceRefreshParam, compact: compactParam, maxPoints: maxPointsParam } = req.query;
     const forceRefresh = forceRefreshParam === 'true';
+    const isCompact = compactParam === 'true';
+    const maxPoints = maxPointsParam ? Math.max(10, Math.min(2000, parseInt(maxPointsParam, 10) || 0)) : 0;
+
+    const responseCacheKey = `${range || ''}|${startDate || ''}|${endDate || ''}|${isCompact}|${maxPoints}`;
+    if (!forceRefresh) {
+      const cached = _dailyPnlResponseCache.get(responseCacheKey);
+      if (cached && Date.now() < cached.expiry) {
+        return res.json(cached.data);
+      }
+    }
 
     // ── 1. Load EOD logs from RAM cache (mtime-validated) ────────────────────
     let eodLogs = getEodLogs().slice();
@@ -289,59 +313,16 @@ router.get('/daily-pnl', authenticateToken, async (req, res) => {
       resolvedUsStocks = lastTradingLog.us_stocks;
     }
 
-    // Mutual funds and NPS NAVs are published once daily at night (AMFI after 21:00 IST).
-    // Bank savings and EPF are ledger-based. During intraday trading, unless a transaction
-    // occurred today in that category, their valuation strictly carries forward yesterday's finalized close.
-    const hasMfTxToday = todayTxs.some(t => {
-      const h = holdings.find(x => x.id === t.holding_id);
-      return h && h.category_id === 'mutual_funds';
-    });
-    if (!hasMfTxToday && lastTradingLog && lastTradingLog.mutual_funds !== undefined) {
-      resolvedMf = lastTradingLog.mutual_funds;
-    }
+    // Mutual funds, NPS, Bank savings, EPF, and liabilities reflect live canonical holdings/ledger balances on active days.
+    // On non-trading days with zero portfolio activity, all categories strictly carry forward yesterday's close below.
+    const anyMarketTrading = Boolean(isInTrading || isUsTrading);
+    const hasAnyTxToday = todayTxs.length > 0;
 
-    const hasNpsTxToday = todayTxs.some(t => {
-      const h = holdings.find(x => x.id === t.holding_id);
-      return h && h.category_id === 'nps';
-    });
-    if (!hasNpsTxToday && lastTradingLog && lastTradingLog.nps !== undefined) {
-      resolvedNps = lastTradingLog.nps;
-    }
-
-    const hasSavingsTxToday = todayTxs.some(t => {
-      const h = holdings.find(x => x.id === t.holding_id);
-      return h && h.category_id === 'bank';
-    });
-    if (!hasSavingsTxToday && lastTradingLog && lastTradingLog.savings !== undefined) {
-      resolvedSavings = lastTradingLog.savings;
-    }
-
-    const hasEpfTxToday = todayTxs.some(t => {
-      const h = holdings.find(x => x.id === t.holding_id);
-      return h && h.category_id === 'epf';
-    });
-    if (!hasEpfTxToday && lastTradingLog && lastTradingLog.epf !== undefined) {
-      resolvedEpf = lastTradingLog.epf;
-    }
-
-    // Liabilities (loans and credit cards) are ledger-based and only change on transaction execution.
-    // If no transaction occurred today in that liability, strictly carry forward yesterday's balance.
-    const hasLoanTxToday = todayTxs.some(t => {
-      if (!t.liability_id) return false;
-      const l = (liabilities || []).find(x => x.id === t.liability_id);
-      return l && (l.category_id === 'loans' || (l.name || '').toLowerCase().includes('loan'));
-    });
-    if (!hasLoanTxToday && lastTradingLog && lastTradingLog.loan !== undefined) {
-      resolvedLoan = lastTradingLog.loan;
-    }
-
-    const hasCreditTxToday = todayTxs.some(t => {
-      if (!t.liability_id) return false;
-      const l = (liabilities || []).find(x => x.id === t.liability_id);
-      return l && (l.category_id === 'credit_cards' || (l.name || '').toLowerCase().includes('card'));
-    });
-    if (!hasCreditTxToday && lastTradingLog && lastTradingLog.credits !== undefined) {
-      resolvedCredits = lastTradingLog.credits;
+    if (!anyMarketTrading && !hasAnyTxToday && lastTradingLog) {
+      if (lastTradingLog.savings !== undefined) resolvedSavings = lastTradingLog.savings;
+      if (lastTradingLog.epf !== undefined) resolvedEpf = lastTradingLog.epf;
+      if (lastTradingLog.loan !== undefined) resolvedLoan = lastTradingLog.loan;
+      if (lastTradingLog.credits !== undefined) resolvedCredits = lastTradingLog.credits;
     }
 
     resolvedDebt = Number((resolvedLoan + resolvedCredits).toFixed(2));
@@ -352,7 +333,7 @@ router.get('/daily-pnl', authenticateToken, async (req, res) => {
     let resolvedRbl = Number((liveTodayValuation.rbl ?? lastTradingLog?.rbl ?? 0).toFixed(2));
     let resolvedSbi = Number((liveTodayValuation.sbi ?? lastTradingLog?.sbi ?? 0).toFixed(2));
     let resolvedFederal = Number((liveTodayValuation.federal ?? lastTradingLog?.federal ?? 0).toFixed(2));
-    if (!hasSavingsTxToday && lastTradingLog) {
+    if (!anyMarketTrading && !hasAnyTxToday && lastTradingLog) {
       if (lastTradingLog.hdfc !== undefined) resolvedHdfc = lastTradingLog.hdfc;
       if (lastTradingLog.indusind !== undefined) resolvedIndusind = lastTradingLog.indusind;
       if (lastTradingLog.idfc !== undefined) resolvedIdfc = lastTradingLog.idfc;
@@ -367,9 +348,6 @@ router.get('/daily-pnl', authenticateToken, async (req, res) => {
     const prevTotalWealth = Number((lastTradingLog?.total_wealth ?? lastTradingLog?.wealth ?? lastTradingLog?.net_worth_inr ?? totalWealth).toFixed(2));
     const prevTotalAssets = Number((lastTradingLog?.total_assets ?? lastTradingLog?.total_assets_inr ?? totalAssets).toFixed(2));
     const prevLiabilities = Number((lastTradingLog?.debt ?? lastTradingLog?.liabilities_inr ?? resolvedDebt).toFixed(2));
-
-    const anyMarketTrading = Boolean(isInTrading || isUsTrading);
-    const hasAnyTxToday = todayTxs.length > 0;
 
     let dailyPnl = Number((totalWealth - prevTotalWealth).toFixed(2));
     let pnlPct = prevTotalWealth > 0 ? Number(((dailyPnl / prevTotalWealth) * 100).toFixed(2)) : 0;
@@ -595,7 +573,46 @@ router.get('/daily-pnl', authenticateToken, async (req, res) => {
       });
     }
 
-    res.json(resultLogs);
+    // Optional downsampling and compact projection for Overview Trend Chart
+    let finalOutput = resultLogs;
+    if (maxPoints > 0 && finalOutput.length > maxPoints) {
+      const step = Math.max(1, Math.floor(finalOutput.length / maxPoints));
+      const sampled = [];
+      for (let i = 0; i < finalOutput.length; i += step) {
+        sampled.push(finalOutput[i]);
+      }
+      const lastItem = finalOutput[finalOutput.length - 1];
+      if (sampled.length > 0 && sampled[sampled.length - 1].log_date !== lastItem.log_date) {
+        sampled.push(lastItem);
+      }
+      finalOutput = sampled;
+    }
+    if (isCompact) {
+      finalOutput = finalOutput.map(r => ({
+        log_date: r.log_date,
+        net_worth_inr: r.net_worth_inr,
+        total_assets_inr: r.total_assets_inr,
+        liabilities_inr: r.liabilities_inr,
+        indian_stocks: r.indian_stocks,
+        us_stocks: r.us_stocks,
+        mutual_funds: r.mutual_funds,
+        nps: r.nps,
+        savings: r.savings,
+        epf: r.epf,
+        loan: r.loan,
+        credits: r.credits
+      }));
+    }
+
+    if (_dailyPnlResponseCache.size > 24) {
+      _dailyPnlResponseCache.clear();
+    }
+    _dailyPnlResponseCache.set(responseCacheKey, {
+      data: finalOutput,
+      expiry: Date.now() + DAILY_PNL_RESPONSE_TTL_MS
+    });
+
+    res.json(finalOutput);
   } catch (err) {
     console.error('[API Error - /api/daily-pnl]:', err);
     res.status(500).json({ error: err.message });

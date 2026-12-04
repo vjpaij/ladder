@@ -4,6 +4,7 @@ import { liveQuoteCache } from './priceEngine.js';
 import { scheduleAutoSyncFromPortfolio } from './tradingJournalService.js';
 import { invalidateStockIntelligenceCache } from '../routes/stockIntelligence.js';
 import { invalidateBuyCache } from '../routes/buyAnalysis.js';
+import { invalidateAllPortfolioCaches } from './cacheCoordinator.js';
 
 /**
  * Universal Chronological Position Recalculation Engine
@@ -118,6 +119,8 @@ export async function recalculateHoldingState(holdingId) {
             quoteDate: new Date().toISOString().split('T')[0]
           });
         }
+
+        invalidateAllPortfolioCaches({ includeTransactions: true, includeStockIntelligence: false, includeBenchmark: true });
 
         return { holdingId, type: 'balance', currentBalance: netBalance, status };
       }
@@ -280,8 +283,7 @@ export async function recalculateHoldingState(holdingId) {
       });
 
       scheduleAutoSyncFromPortfolio();
-      invalidateStockIntelligenceCache();
-      invalidateBuyCache();
+      invalidateAllPortfolioCaches({ includeTransactions: true, includeBuyAnalysis: true, includeStockIntelligence: true, includeBenchmark: true });
 
       return {
         holdingId,
@@ -331,6 +333,8 @@ export async function recalculateHoldingState(holdingId) {
         outstanding_balance: parseFloat(netDebt.toFixed(2)),
         updated_at: new Date().toISOString()
       });
+
+      invalidateAllPortfolioCaches({ includeTransactions: true, includeStockIntelligence: false, includeBenchmark: true });
 
       return { holdingId, type: 'liability', outstandingBalance: netDebt };
     }

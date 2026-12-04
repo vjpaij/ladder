@@ -12,6 +12,7 @@ import { deleteStockSplit, updateStockSplit } from '../services/corporateActionS
 import { supabase } from '../supabaseClient.js';
 import { scheduleAutoSyncFromPortfolio } from '../services/tradingJournalService.js';
 import { recomputeSettledAmortizationChain } from '../services/loanEngine.js';
+import { invalidateAllPortfolioCaches } from '../services/cacheCoordinator.js';
 
 const router = express.Router();
 
@@ -84,8 +85,7 @@ router.delete('/transactions/:id', authenticateToken, async (req, res) => {
     triggerEodRebuildIfPastDate(txs[0].date);
 
     scheduleAutoSyncFromPortfolio();
-    invalidateBuyCache();
-    invalidateStockIntelligenceCache();
+    invalidateAllPortfolioCaches({ includeTransactions: true, includeBuyAnalysis: true, includeStockIntelligence: true, includeBenchmark: true });
 
     res.json({ success: true, message: 'Transaction deleted and holding position automatically recalculated.' });
   } catch (err) {
@@ -165,8 +165,7 @@ router.put('/transactions/:id', authenticateToken, async (req, res) => {
     triggerEodRebuildIfPastDate(updates.date || txs[0].date);
 
     scheduleAutoSyncFromPortfolio();
-    invalidateBuyCache();
-    invalidateStockIntelligenceCache();
+    invalidateAllPortfolioCaches({ includeTransactions: true, includeBuyAnalysis: true, includeStockIntelligence: true, includeBenchmark: true });
 
     res.json({ success: true, message: 'Transaction updated and holding position automatically recalculated.' });
   } catch (err) {

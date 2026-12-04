@@ -23,6 +23,7 @@ import { fetchChartinkBreakouts } from '../services/stockIntelligence/chartinkSc
 import { liveQuoteCache, resolveHoldingPrice } from '../services/priceEngine.js';
 import { buildStockAnalyses } from '../services/stockIntelligence/analysisService.js';
 import { buildBuyAnalyses, buildBuyPortfolioSummary } from '../services/stockIntelligence/buyAnalysisService.js';
+import { registerCacheInvalidator } from '../services/cacheCoordinator.js';
 import { buildCandidateUniverse, addToWatchlist, removeFromWatchlist, loadWatchlist, loadUniverseCache, saveUniverseCache } from '../services/stockIntelligence/buyUniverseProvider.js';
 import { batchComputeEarningsCatalysts, getFullEarningsCalendar } from '../services/stockIntelligence/earningsCatalystService.js';
 import { fetchNewsSignals, loadNewsCache, buildUniverseNewsMap } from '../services/stockIntelligence/newsIntelService.js';
@@ -55,6 +56,8 @@ export function invalidateBuyCache() {
   _buyAnalysisCacheTimestamp = 0;
   _fundamentalsCacheMap = null;
 }
+
+registerCacheInvalidator('buyAnalysis', invalidateBuyCache);
 
 // In-memory fundamentals cache to avoid hundreds of synchronous disk reads per evaluation
 let _fundamentalsCacheMap = null;

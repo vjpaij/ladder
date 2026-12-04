@@ -222,9 +222,9 @@ export default function HoldingDetailModal({ holding, onClose, onRefresh }) {
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [holding, onClose, deleteConfirmTx, editingTxId]);
 
-  const fetchDetail = useCallback(async (isInitial = false) => {
+  const fetchDetail = useCallback(async (isInitial = false, retryCount = 0) => {
     if (!holding?.id) return;
-    if (isInitial) {
+    if (isInitial && retryCount === 0) {
       setLoading(true);
       setError(null);
       setDetail(null);
@@ -236,6 +236,11 @@ export default function HoldingDetailModal({ holding, onClose, onRefresh }) {
         if (isInitial) setLoading(false);
       }
     } catch (err) {
+      const status = err.response?.status;
+      if (isInitial && retryCount < 2 && (!status || status === 502 || status === 503 || status === 504)) {
+        setTimeout(() => fetchDetail(true, retryCount + 1), 1500 * (retryCount + 1));
+        return;
+      }
       if (isInitial) {
         setError(err.response?.data?.error || err.message);
         setLoading(false);
@@ -597,8 +602,15 @@ export default function HoldingDetailModal({ holding, onClose, onRefresh }) {
               )}
 
               {error && (
-                <div className="flex items-center justify-center h-60 text-rose-400 text-sm">
-                  Failed to load: {error}
+                <div className="flex flex-col items-center justify-center h-60 gap-3 text-rose-400 text-sm">
+                  <span>Failed to load: {error}</span>
+                  <button
+                    type="button"
+                    onClick={() => fetchDetail(true)}
+                    className="px-3 py-1.5 rounded-lg text-xs font-medium bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 transition-colors cursor-pointer"
+                  >
+                    Retry
+                  </button>
                 </div>
               )}
 

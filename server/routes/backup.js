@@ -5,6 +5,7 @@ import { createCloudBackup, listCloudBackups, deleteCloudBackup, deleteAllCloudB
 import { restoreCloudBackup } from '../../scripts/restore_backup.mjs';
 import { authenticateToken } from '../middleware/auth.js';
 import { getWalStatus, flushWal } from '../services/walFlusherService.js';
+import { invalidateAllPortfolioCaches } from '../services/cacheCoordinator.js';
 
 const router = express.Router();
 
@@ -99,6 +100,7 @@ router.post('/cloud-backups/restore', authenticateToken, async (req, res) => {
     const result = await restoreCloudBackup(filename || null, onProgress);
 
     // restoreCloudBackup seeds RAM and disk cache from the exact restored snapshot.
+    invalidateAllPortfolioCaches({ includeTransactions: true, includeBuyAnalysis: true, includeStockIntelligence: true, includeBenchmark: true });
 
     job.status = 'running';
     job.message = 'Database restored. Rebuilding historical EOD valuation records in background...';

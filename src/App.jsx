@@ -56,16 +56,18 @@ function AppInner() {
 function AuthenticatedApp() {
   const { setFxRate, showError, showSuccess, showPrompt } = useThemeAuth();
   const [currentView, setCurrentView] = useState('overview');
-  // Instant SWR hydration: render immediately from client-side cache while revalidating in background
+  // Instant SWR hydration within the current browser tab session (never serve stale cross-session localStorage on fresh login)
   const [summary, setSummary] = useState(() => {
     try {
-      const raw = sessionStorage.getItem('ladder_cache_summary') || localStorage.getItem('ladder_cache_summary');
+      if (sessionStorage.getItem('ladder_fresh_login') === '1') return null;
+      const raw = sessionStorage.getItem('ladder_cache_summary');
       return raw ? JSON.parse(raw) : null;
     } catch { return null; }
   });
   const [holdings, setHoldings] = useState(() => {
     try {
-      const raw = sessionStorage.getItem('ladder_cache_holdings') || localStorage.getItem('ladder_cache_holdings');
+      if (sessionStorage.getItem('ladder_fresh_login') === '1') return [];
+      const raw = sessionStorage.getItem('ladder_cache_holdings');
       if (!raw) return [];
       const parsed = JSON.parse(raw);
       return Array.isArray(parsed) ? parsed.filter(h => h.id !== '443a9aff-f457-4c80-90a1-9157172cfaa9') : [];
@@ -73,7 +75,8 @@ function AuthenticatedApp() {
   });
   const [liabilities, setLiabilities] = useState(() => {
     try {
-      const raw = sessionStorage.getItem('ladder_cache_liabilities') || localStorage.getItem('ladder_cache_liabilities');
+      if (sessionStorage.getItem('ladder_fresh_login') === '1') return [];
+      const raw = sessionStorage.getItem('ladder_cache_liabilities');
       return raw ? JSON.parse(raw) : [];
     } catch { return []; }
   });
@@ -99,7 +102,12 @@ function AuthenticatedApp() {
   };
 
   useEffect(() => {
-    fetchDashboardData();
+    let isFreshLogin = false;
+    try {
+      isFreshLogin = sessionStorage.getItem('ladder_fresh_login') === '1';
+      sessionStorage.removeItem('ladder_fresh_login');
+    } catch {}
+    fetchDashboardData(false, isFreshLogin);
 
     // Defer background price auto-sync by 1.5s so initial dashboard render has 100% priority
     const loginRefreshTimer = setTimeout(() => {
@@ -188,11 +196,12 @@ function AuthenticatedApp() {
     }
   }, [toast]);
 
-  const fetchDashboardData = async (isSilent = false) => {
+  const fetchDashboardData = async (isSilent = false, forceRefresh = false) => {
     try {
+      const qs = forceRefresh ? '?forceRefresh=true' : '';
       const [sumRes, holdRes, liabRes] = await Promise.all([
-        axios.get('/api/summary'),
-        axios.get('/api/holdings'),
+        axios.get(`/api/summary${qs}`),
+        axios.get(`/api/holdings${qs}`),
         axios.get('/api/liabilities')
       ]);
       const cleanHoldings = Array.isArray(holdRes.data)
@@ -203,14 +212,11 @@ function AuthenticatedApp() {
       setLiabilities(liabRes.data);
       setLastUpdated(new Date().toLocaleTimeString());
 
-      // Persist snapshot to client storage for instantaneous zero-latency SWR rehydration on next visit
+      // Persist snapshot to sessionStorage for fast tab navigation within the active session
       try {
         sessionStorage.setItem('ladder_cache_summary', JSON.stringify(sumRes.data));
-        localStorage.setItem('ladder_cache_summary', JSON.stringify(sumRes.data));
         sessionStorage.setItem('ladder_cache_holdings', JSON.stringify(cleanHoldings));
-        localStorage.setItem('ladder_cache_holdings', JSON.stringify(cleanHoldings));
         sessionStorage.setItem('ladder_cache_liabilities', JSON.stringify(liabRes.data));
-        localStorage.setItem('ladder_cache_liabilities', JSON.stringify(liabRes.data));
       } catch (_) {}
 
       // Sync live FX rate into global context so all currency conversions use today's real rate
@@ -240,8 +246,22 @@ function AuthenticatedApp() {
       setIsRefreshing(true);
     }
     try {
-      await axios.post('/api/refresh-prices', { trigger });
-      await fetchDashboardData(true);
+      const refreshRes = await axios.post('/api/refresh-prices', { trigger });
+      if (refreshRes.data?.queued) {
+        // Background login sync runs asynchronously on the server; poll until completion then force-sync UI
+        for (let attempt = 0; attempt < 6; attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 2500));
+          try {
+            const st = await axios.get('/api/refresh-prices/status');
+            if (!st.data?.active) break;
+          } catch {
+            break;
+          }
+        }
+        await fetchDashboardData(true, true);
+      } else {
+        await fetchDashboardData(true, true);
+      }
       if (!isSilent) {
         setToast({
           type: 'success',

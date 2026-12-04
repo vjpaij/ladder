@@ -59,7 +59,7 @@ async function runIntegrityAudit() {
   // 3. Mathematical Valuation Canonical Engine
   console.log('[Test 2] Computing Canonical Portfolio Valuation Engine...');
   const canonical = computePortfolioValuation(holdings, liabilities, livePriceMap, effectiveUsFx);
-  const anyMarketTrading = isAnyMarketOpen();
+  const anyMarketTrading = isTradingDay(todayDateStr, 'NSE') || isTradingDay(todayDateStr, 'NYSE') || isAnyMarketOpen();
   const hasAnyTxToday = allTxs.some(t => t.date === todayDateStr);
   if (!anyMarketTrading && !hasAnyTxToday && eodLogs.length > 0) {
     const lastTradingLog = eodLogs.filter(l => l.date < todayDateStr).at(-1);
@@ -160,10 +160,15 @@ async function runIntegrityAudit() {
 
     // 4c. Universal Categorical Breakdown Parity across Holdings, Summary, and Calendar
     catSums = {};
+    const catInvestedSums = {};
     holdingsRes.forEach(h => {
       const cat = h.category_id;
       if (!catSums[cat]) catSums[cat] = 0;
+      if (!catInvestedSums[cat]) catInvestedSums[cat] = 0;
       catSums[cat] = Number((catSums[cat] + (h.currentValueINR || 0)).toFixed(2));
+      if (cat !== 'bank' && cat !== 'epf' && Number(h.quantity) > 0) {
+        catInvestedSums[cat] = Number((catInvestedSums[cat] + (h.investedValueINR || 0)).toFixed(2));
+      }
     });
 
     const categoryChecks = [
@@ -177,10 +182,16 @@ async function runIntegrityAudit() {
 
     for (const cat of categoryChecks) {
       const hSum = catSums[cat.id] || 0;
-      const sVal = Number((sumRes.categoryMetrics?.find(c => c.id === cat.id)?.currentINR || 0).toFixed(2));
+      const hInvSum = catInvestedSums[cat.id] || 0;
+      const sumCat = sumRes.categoryMetrics?.find(c => c.id === cat.id);
+      const sVal = Number((sumCat?.currentINR || 0).toFixed(2));
+      const sInvVal = Number((sumCat?.investedINR || 0).toFixed(2));
       const cVal = Number((latestCalendarLog[cat.logKey] ?? latestCalendarLog.breakdown?.[cat.logKey] ?? 0).toFixed(2));
       assert.strictEqual(hSum, sVal, `${cat.name} Holdings sum (₹${hSum}) must match Dashboard Summary (₹${sVal})`);
       assert.strictEqual(hSum, cVal, `${cat.name} Holdings sum (₹${hSum}) must match Calendar breakdown (₹${cVal})`);
+      if (cat.id !== 'bank' && cat.id !== 'epf') {
+        assert.strictEqual(hInvSum, sInvVal, `${cat.name} Holdings invested sum (₹${hInvSum}) must match Dashboard Summary invested (₹${sInvVal})`);
+      }
     }
 
     console.log(`✓ Holding-Level Zero-Quantity & Individual Valuation Invariance Verified across ${holdingsRes.length} assets.`);

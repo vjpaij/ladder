@@ -6,6 +6,7 @@ import { supabase } from '../supabaseClient.js';
 import { storeRate, getPersistedRate, scheduleRetry, registerFetchFunction, recordDailyFxRate } from './fxRateStore.js';
 import { getHistoricalPricesMap } from './historicalPriceStore.js';
 import { resolveCanonicalTicker, getCleanSymbol } from './stockIntelligence/symbolAliasService.js';
+import { invalidateAllPortfolioCaches } from './cacheCoordinator.js';
 
 export const liveQuoteCache = new Map();
 
@@ -1046,6 +1047,10 @@ export async function syncAllMissingNavs(options = {}) {
     }
   }));
 
+  if (results.npsUpdated > 0 || results.mfUpdated > 0) {
+    invalidateAllPortfolioCaches({ includeTransactions: false, includeStockIntelligence: false });
+  }
+
   return results;
 }
 
@@ -1522,6 +1527,10 @@ export async function refreshHoldingsPrices({ activeOnly = true, persistToDb = f
     })()
   ]);
 
+  if (updatedCount > 0) {
+    invalidateAllPortfolioCaches({ includeTransactions: false, includeStockIntelligence: true });
+  }
+
   return { updatedCount, fxRate, activeCount: holdings.length };
 }
 
@@ -1670,6 +1679,7 @@ export async function refreshSingleHoldingQuote(holding, { persistToDb = true } 
 
   updateCacheRow('holdings', h.id, updates);
   if (persistToDb) await db.update('holdings', h.id, updates);
+  invalidateAllPortfolioCaches({ includeTransactions: false, includeStockIntelligence: true });
 
   return updates;
 }

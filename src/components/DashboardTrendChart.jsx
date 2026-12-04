@@ -281,6 +281,12 @@ export default function DashboardTrendChart({
     const step = Math.max(1, Math.floor(eodLogs.length / 100)); // Sample gracefully if >100 points
     const sampled = [];
 
+    const firstMs = Date.parse(`${eodLogs[0]?.log_date || ''}T00:00:00Z`);
+    const lastMs = Date.parse(`${eodLogs[eodLogs.length - 1]?.log_date || ''}T00:00:00Z`);
+    const spanDays = Number.isFinite(firstMs) && Number.isFinite(lastMs)
+      ? Math.max(1, Math.round((lastMs - firstMs) / 86400000))
+      : eodLogs.length;
+
     const buildDataPoint = (item) => {
       const dParts = (item.log_date || '').split('-');
       let dateLabel = item.log_date;
@@ -288,8 +294,8 @@ export default function DashboardTrendChart({
         const dObj = new Date(`${item.log_date}T00:00:00Z`);
         dateLabel = dObj.toLocaleDateString('en-IN', {
           month: 'short',
-          day: eodLogs.length <= 90 ? 'numeric' : undefined,
-          year: eodLogs.length > 365 ? '2-digit' : undefined,
+          day: spanDays <= 90 ? 'numeric' : undefined,
+          year: spanDays > 365 ? '2-digit' : undefined,
           timeZone: 'UTC'
         });
       }

@@ -24,6 +24,7 @@ import { liveQuoteCache, resolveHoldingPrice, refreshActiveHoldingsPrices } from
 import { validateAndHealStockData } from '../services/stockIntelligence/dataIntegrityValidator.js';
 import { generateActionPlan, invalidateActionPlanBaseCache, buildActionPlanCsv } from '../services/stockIntelligence/actionPlanService.js';
 import { runBuyAnalysisEngine, invalidateBuyCache } from './buyAnalysis.js';
+import { registerCacheInvalidator } from '../services/cacheCoordinator.js';
 
 const router = express.Router();
 const backtestCache = new Map();
@@ -103,6 +104,8 @@ export function invalidateStockIntelligenceCache() {
   cachedActionPlanTimestamp = 0;
   invalidateActionPlanBaseCache();
 }
+
+registerCacheInvalidator('stockIntelligence', invalidateStockIntelligenceCache);
 
 export async function warmStockIntelligenceCache() {
   try {

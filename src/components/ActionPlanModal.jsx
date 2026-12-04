@@ -104,9 +104,18 @@ export default function ActionPlanModal({ isOpen, onClose }) {
     return plan?.pruningSells || (plan?.sells || []).filter(s => s.isPruning);
   }, [plan?.pruningSells, plan?.sells]);
 
+  const fetchAbortRef = useRef(null);
+
   const fetchPlan = useCallback(async (cash = null, mode = null, retryAttempt = 0, forceRefresh = false) => {
-    setLoading(true);
-    setError(null);
+    if (retryAttempt === 0) {
+      if (fetchAbortRef.current) {
+        fetchAbortRef.current.abort();
+      }
+      fetchAbortRef.current = new AbortController();
+      setLoading(true);
+      setError(null);
+    }
+    const signal = fetchAbortRef.current?.signal;
     try {
       const params = {};
       if (cash !== null && cash !== undefined) {
@@ -118,7 +127,7 @@ export default function ActionPlanModal({ isOpen, onClose }) {
       if (forceRefresh) {
         params.refresh = 'true';
       }
-      const res = await axios.get('/api/stock-intelligence/action-plan', { params });
+      const res = await axios.get('/api/stock-intelligence/action-plan', { params, signal });
       setPlan(res.data);
       try {
         sessionStorage.setItem('ladder_action_plan_cache', JSON.stringify(res.data));
@@ -139,15 +148,25 @@ export default function ActionPlanModal({ isOpen, onClose }) {
         }
       }
     } catch (err) {
-      if (err.response?.status === 429 && retryAttempt < 2) {
-        const delayMs = 1500 * (retryAttempt + 1);
+      if (axios.isCancel?.(err) || err.name === 'CanceledError' || err.code === 'ERR_CANCELED') {
+        return;
+      }
+      const status = err.response?.status;
+      if ((status === 429 || status === 502 || status === 503 || status === 504) && retryAttempt < 4) {
+        const retryAfterSec = Number(err.response?.headers?.['retry-after']);
+        const delayMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+          ? Math.min(retryAfterSec * 1000, 15000)
+          : Math.min(1500 * Math.pow(2, retryAttempt), 10000);
         await new Promise(resolve => setTimeout(resolve, delayMs));
-        return fetchPlan(cash, mode, retryAttempt + 1);
+        if (signal?.aborted) return;
+        return fetchPlan(cash, mode, retryAttempt + 1, forceRefresh);
       }
       console.error('[ActionPlanModal] Fetch error:', err);
       setError(err.response?.data?.error || err.message || 'Failed to generate action plan');
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) {
+        setLoading(false);
+      }
     }
   }, []);
 

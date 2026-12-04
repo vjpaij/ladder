@@ -105,43 +105,45 @@ export default function OverviewView({ summary, holdings, liabilities, onNavigat
   // --- Net Worth History: True Historical EOD Data from /api/daily-pnl ---
   const [eodLogs, setEodLogs] = useState([]);
   const [loadingEod, setLoadingEod] = useState(false);
+  const eodDebounceRef = React.useRef(null);
 
   const fetchEodLogs = React.useCallback(() => {
-    let isMounted = true;
-    setLoadingEod(true);
-    let url = `/api/daily-pnl?range=ALL`;
+    let url = `/api/daily-pnl?range=ALL&compact=true&maxPoints=150`;
     if (rangeFilter.type === 'ALL') {
-      url = `/api/daily-pnl?range=ALL`;
+      url = `/api/daily-pnl?range=ALL&compact=true&maxPoints=150`;
     } else if (rangeFilter.startDate && rangeFilter.endDate) {
-      url = `/api/daily-pnl?startDate=${rangeFilter.startDate}&endDate=${rangeFilter.endDate}`;
+      url = `/api/daily-pnl?startDate=${rangeFilter.startDate}&endDate=${rangeFilter.endDate}&compact=true&maxPoints=150`;
     } else if (rangeFilter.rangeKey) {
-      url = `/api/daily-pnl?range=${rangeFilter.rangeKey}`;
+      url = `/api/daily-pnl?range=${rangeFilter.rangeKey}&compact=true&maxPoints=150`;
     }
 
+    setLoadingEod(true);
     axios.get(url)
       .then(res => {
-        if (isMounted && Array.isArray(res.data)) {
+        if (Array.isArray(res.data)) {
           setEodLogs(res.data);
         }
       })
       .catch(err => console.error('[OverviewView] Failed to fetch EOD logs for chart:', err))
       .finally(() => {
-        if (isMounted) setLoadingEod(false);
+        setLoadingEod(false);
       });
-
-    return () => {
-      isMounted = false;
-    };
   }, [rangeFilter]);
 
   useEffect(() => {
     fetchEodLogs();
-  }, [fetchEodLogs, summary?.netWorthINR, summary?.totalAssetsINR, summary?.totalLiabilitiesINR]);
+  }, [fetchEodLogs]);
 
   useEffect(() => {
-    const handleUpdate = () => fetchEodLogs();
-    window.addEventListener('ladder-data-updated', handleUpdate);
-    return () => window.removeEventListener('ladder-data-updated', handleUpdate);
+    const scheduleRefresh = () => {
+      if (eodDebounceRef.current) clearTimeout(eodDebounceRef.current);
+      eodDebounceRef.current = setTimeout(() => fetchEodLogs(), 150);
+    };
+    window.addEventListener('ladder-data-updated', scheduleRefresh);
+    return () => {
+      if (eodDebounceRef.current) clearTimeout(eodDebounceRef.current);
+      window.removeEventListener('ladder-data-updated', scheduleRefresh);
+    };
   }, [fetchEodLogs]);
 
   if (!summary) return <OverviewSkeleton />;
