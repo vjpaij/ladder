@@ -5,9 +5,10 @@ import { invalidateHoldingsResponseCache } from './holdings.js';
 import axios from 'axios';
 import db from '../db.js';
 import { supabase } from '../supabaseClient.js';
-import { refreshAllHoldingsPrices, refreshActiveHoldingsPrices, fetchNpsHistoricalNav, syncAllMissingNavs, clearProteanCache, fetchProteanNpsNavBatch, isProteanNavStale } from '../services/priceEngine.js';
+import { refreshAllHoldingsPrices, refreshActiveHoldingsPrices, fetchNpsHistoricalNav, syncAllMissingNavs, clearProteanCache, fetchProteanNpsNavBatch, isProteanNavStale, formatCleanQuoteDate } from '../services/priceEngine.js';
 import { loadHistoricalPricesAsync } from '../services/historicalPriceStore.js';
-import { runComprehensiveSelfHealing, syncRecentNpsEodValuations } from '../services/selfHealingService.js';
+import { runComprehensiveSelfHealing, syncRecentNpsEodValuations, healRecentHistoricalPrices, healLiabilityBalances } from '../services/selfHealingService.js';
+import { getTodayIST, getLastTradingDay } from '../services/marketCalendar.js';
 import { invalidateBuyCache } from './buyAnalysis.js';
 import { invalidateStockIntelligenceCache } from './stockIntelligence.js';
 import { processDueSips } from '../services/sipEngine.js';
@@ -16,7 +17,7 @@ import { authenticateToken } from '../middleware/auth.js';
 import { logSyncEvent } from '../services/syncLogService.js';
 import { invalidateAllPortfolioCaches } from '../services/cacheCoordinator.js';
 
-let _loginSyncState = { active: false, lastCompletedAt: 0 };
+let _loginSyncState = { active: false, lastCompletedAt: 0, updatedCount: 0 };
 
 const router = express.Router();
 
@@ -249,7 +250,7 @@ router.post('/refresh-prices', authenticateToken, async (req, res) => {
   const isLogin = req.body?.trigger === 'LOGIN' || req.query?.trigger === 'LOGIN';
 
   if (isLogin) {
-    _loginSyncState = { ..._loginSyncState, active: true };
+    _loginSyncState = { ..._loginSyncState, active: true, updatedCount: 0 };
     // Fast-path: Return immediately so login and dashboard render are 100% unblocked (0ms latency)
     res.json({
       success: true,
@@ -260,21 +261,44 @@ router.post('/refresh-prices', authenticateToken, async (req, res) => {
 
     // Execute background quote refresh and missed EOD checks asynchronously without blocking client
     setImmediate(async () => {
+      let totalUpdated = 0;
       try {
         await loadHistoricalPricesAsync();
-        const result = await refreshActiveHoldingsPrices({ forceAll: true, marketSession: 'ALL', persistToDb: false });
+        const result = await refreshActiveHoldingsPrices({ forceAll: true, marketSession: 'ALL', persistToDb: true });
+        totalUpdated += Number(result?.updatedCount) || 0;
+
+        // Throttled (15m) recent historical close, NAV & liability healing on login
+        const shouldDeepHeal = !_loginSyncState.lastCompletedAt || (Date.now() - _loginSyncState.lastCompletedAt > 15 * 60 * 1000);
+        if (shouldDeepHeal && !process.env.RENDER && process.env.NODE_ENV !== 'production') {
+          const liabHeal = await healLiabilityBalances().catch(() => ({ healed: 0 }));
+          const histHeal = await healRecentHistoricalPrices({ triggerEodSync: true }).catch(() => ({ updated: 0 }));
+          if (liabHeal.healed > 0 && !(histHeal.updated > 0)) {
+            const lastDay = getLastTradingDay(getTodayIST(), 'NSE');
+            try {
+              const { fork } = await import('node:child_process');
+              const scriptPath = (await import('node:path')).default.join(process.cwd(), 'scripts', 'rebuild_portfolio_eod.mjs');
+              const child = fork(scriptPath, [`--from=${lastDay}`, '--no-heal'], { stdio: 'ignore' });
+              await new Promise(resolve => child.on('exit', resolve));
+            } catch (_) {}
+          }
+          totalUpdated += (Number(liabHeal.healed) || 0) + (Number(histHeal.updated) || 0);
+        }
+
         let missedEodStatus = null;
         try {
           missedEodStatus = await checkAndTriggerMissedEodRebuild({ waitForCompletion: false });
+          if (missedEodStatus?.rebuilt || missedEodStatus?.triggeredAsync) totalUpdated++;
         } catch (_) {}
 
-        // Invalidate all server-side caches so next poll picks up newly refreshed prices
-        invalidateAllPortfolioCaches({
-          includeTransactions: true,
-          includeBuyAnalysis: true,
-          includeStockIntelligence: true,
-          includeBenchmark: true
-        });
+        // Only invalidate summary/holdings/daily-pnl caches when prices/balances actually changed; never wipe buyAnalysis
+        if (totalUpdated > 0) {
+          invalidateAllPortfolioCaches({
+            includeTransactions: false,
+            includeBuyAnalysis: false,
+            includeStockIntelligence: true,
+            includeBenchmark: false
+          });
+        }
 
         const durationMs = Date.now() - startTime;
         logSyncEvent({
@@ -284,12 +308,12 @@ router.post('/refresh-prices', authenticateToken, async (req, res) => {
           runTime: new Date().toISOString(),
           status: 'SUCCESS',
           durationMs,
-          details: `Refreshed live quotes and NAVs across all asset classes (${result?.updatedCount || 'all'} holdings updated).${missedEodStatus?.needed ? ' Catch-up EOD rebuild launched.' : ''}`
+          details: `Checked live quotes and NAVs (${totalUpdated} change(s)).${missedEodStatus?.needed ? ' Catch-up EOD rebuild launched.' : ''}`
         });
       } catch (bgErr) {
         console.warn('[RefreshPrices:LoginBackground] Warning:', bgErr.message);
       } finally {
-        _loginSyncState = { active: false, lastCompletedAt: Date.now() };
+        _loginSyncState = { active: false, lastCompletedAt: Date.now(), updatedCount: totalUpdated };
       }
     });
     return;
@@ -370,14 +394,15 @@ router.post('/refresh-prices', authenticateToken, async (req, res) => {
     try {
       const npsBatch = await fetchProteanNpsNavBatch();
       const sampleItem = npsBatch && npsBatch.size > 0 ? [...npsBatch.values()][0] : null;
-      const latestPublishedDate = sampleItem?.quoteDate || '12 Nov 2026';
+      const expectedNpsDate = formatCleanQuoteDate(getLastTradingDay(getTodayIST(), 'NSE'));
+      const latestPublishedDate = sampleItem?.quoteDate || expectedNpsDate;
       const isAwaiting = isProteanNavStale();
       npsStatus = {
         latestPublishedDate,
-        awaitingDate: '13 Nov 2026',
+        awaitingDate: expectedNpsDate,
         isAwaitingPublication: isAwaiting,
         message: isAwaiting 
-          ? `Checked Protean CRA: Latest published archive is ${latestPublishedDate}. Official CRA 13 Nov archive is awaited and will auto-sync on publication.`
+          ? `Checked Protean CRA: Latest published archive is ${latestPublishedDate}. Official CRA ${expectedNpsDate} archive is awaited and will auto-sync on publication.`
           : `NPS NAVs updated to ${latestPublishedDate}!`
       };
     } catch (npsErr) {

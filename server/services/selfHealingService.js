@@ -490,40 +490,48 @@ export async function healRecentHistoricalPrices(options = {}) {
     const affectedDates = new Set();
     const affectedSymbols = new Set();
 
-    // 1. Audit Indian Equities against verified candle closes
-    for (const sym of allInSymbols) {
+    const parseYahooChartPrices = (res, tz) => {
+      const map = {};
+      const r = res?.data?.chart?.result?.[0];
+      if (!r) return map;
+      const timestamps = r.timestamp || [];
+      const quote = r.indicators?.quote?.[0];
+      const adjclose = r.indicators?.adjclose?.[0]?.adjclose;
+      timestamps.forEach((t, i) => {
+        const d = new Date(t * 1000).toLocaleDateString('en-CA', { timeZone: tz });
+        const val = quote?.close?.[i] !== null && quote?.close?.[i] !== undefined ? quote.close[i] : adjclose?.[i];
+        if (val > 0) map[d] = Number(Number(val).toFixed(2));
+      });
+      // Yahoo occasionally leaves the most recent trading bar's close as null even after close while meta has the settled price
+      if (r.meta?.regularMarketPrice > 0 && r.meta?.regularMarketTime) {
+        const metaDate = new Date(r.meta.regularMarketTime * 1000).toLocaleDateString('en-CA', { timeZone: tz });
+        if (!map[metaDate]) {
+          map[metaDate] = Number(Number(r.meta.regularMarketPrice).toFixed(2));
+        }
+      }
+      return map;
+    };
+
+    const runInBatches = async (items, batchSize, worker) => {
+      for (let i = 0; i < items.length; i += batchSize) {
+        await Promise.all(items.slice(i, i + batchSize).map(worker));
+      }
+    };
+
+    // 1. Audit Indian Equities against verified candle closes (concurrent batches of 10)
+    await runInBatches(allInSymbols, 10, async (sym) => {
       let officialMap = {};
       try {
         const url = `https://query1.finance.yahoo.com/v8/finance/chart/${sym}.NS?interval=1d&range=1mo`;
         const res = await axios.get(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 4000 });
-        const r = res.data?.chart?.result?.[0];
-        if (r && r.timestamp) {
-          const timestamps = r.timestamp;
-          const quote = r.indicators?.quote?.[0];
-          const adjclose = r.indicators?.adjclose?.[0]?.adjclose;
-          timestamps.forEach((t, i) => {
-            const d = new Date(t * 1000).toISOString().split('T')[0];
-            const val = quote.close?.[i] !== null && quote.close?.[i] !== undefined ? quote.close[i] : adjclose?.[i];
-            if (val > 0) officialMap[d] = Number(Number(val).toFixed(2));
-          });
-        }
+        officialMap = parseYahooChartPrices(res, 'Asia/Kolkata');
       } catch (_) {}
 
       if (Object.keys(officialMap).length === 0) {
         try {
           const url = `https://query1.finance.yahoo.com/v8/finance/chart/${sym}.BO?interval=1d&range=1mo`;
           const res = await axios.get(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 4000 });
-          const r = res.data?.chart?.result?.[0];
-          if (r && r.timestamp) {
-            const timestamps = r.timestamp;
-            const quote = r.indicators?.quote?.[0];
-            const adjclose = r.indicators?.adjclose?.[0]?.adjclose;
-            timestamps.forEach((t, i) => {
-              const d = new Date(t * 1000).toISOString().split('T')[0];
-              const val = quote.close?.[i] !== null && quote.close?.[i] !== undefined ? quote.close[i] : adjclose?.[i];
-              if (val > 0) officialMap[d] = Number(Number(val).toFixed(2));
-            });
-          }
+          officialMap = parseYahooChartPrices(res, 'Asia/Kolkata');
         } catch (_) {}
       }
 
@@ -544,25 +552,15 @@ export async function healRecentHistoricalPrices(options = {}) {
           }
         }
       }
-    }
+    });
 
-    // 2. Audit US Equities against verified candle closes
-    for (const sym of allUsSymbols) {
+    // 2. Audit US Equities against verified candle closes (concurrent batches of 10)
+    await runInBatches(allUsSymbols, 10, async (sym) => {
       let officialMap = {};
       try {
         const url = `https://query1.finance.yahoo.com/v8/finance/chart/${sym}?interval=1d&range=1mo`;
         const res = await axios.get(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 4000 });
-        const r = res.data?.chart?.result?.[0];
-        if (r && r.timestamp) {
-          const timestamps = r.timestamp;
-          const quote = r.indicators?.quote?.[0];
-          const adjclose = r.indicators?.adjclose?.[0]?.adjclose;
-          timestamps.forEach((t, i) => {
-            const d = new Date(t * 1000).toISOString().split('T')[0];
-            const val = quote.close?.[i] !== null && quote.close?.[i] !== undefined ? quote.close[i] : adjclose?.[i];
-            if (val > 0) officialMap[d] = Number(Number(val).toFixed(2));
-          });
-        }
+        officialMap = parseYahooChartPrices(res, 'America/New_York');
       } catch (_) {}
 
       const storedSeries = hp[sym] || {};
@@ -581,10 +579,10 @@ export async function healRecentHistoricalPrices(options = {}) {
           }
         }
       }
-    }
+    });
 
-    // 3. Audit Mutual Funds against official AMFI historical NAVs
-    for (const code of allMfCodes) {
+    // 3. Audit Mutual Funds against official AMFI historical NAVs (concurrent batches of 8)
+    await runInBatches(allMfCodes, 8, async (code) => {
       let officialMap = {};
       try {
         const url = `https://api.mfapi.in/mf/${code}`;
@@ -618,7 +616,7 @@ export async function healRecentHistoricalPrices(options = {}) {
           }
         }
       }
-    }
+    });
 
     if (dirty) {
       saveHistoricalPricesToFile();
@@ -630,7 +628,7 @@ export async function healRecentHistoricalPrices(options = {}) {
       if (options.triggerEodSync !== false && result.updatedDates.length > 0 && !process.env.RENDER && process.env.NODE_ENV !== 'production') {
         try {
           const scriptPath = path.join(process.cwd(), 'scripts', 'rebuild_portfolio_eod.mjs');
-          const child = fork(scriptPath, ['--incremental'], { stdio: 'inherit' });
+          const child = fork(scriptPath, [`--from=${result.updatedDates[0]}`], { stdio: 'inherit' });
           await new Promise((resolve) => {
             child.on('exit', () => resolve());
           });
@@ -967,6 +965,20 @@ export async function runComprehensiveSelfHealing() {
     navHeal = await syncAllMissingNavs();
   } catch (err) {
     console.warn('[Self-Healing Service] NAV sync warning:', err.message);
+  }
+
+  // Cascade recent EOD logs if historical prices or liability balances were healed in this scan
+  const needsEodRefresh = (liabHeal.healed > 0 || histPriceHeal.updated > 0) && !process.env.RENDER && process.env.NODE_ENV !== 'production';
+  if (needsEodRefresh) {
+    try {
+      const today = getTodayIST();
+      const fromDate = histPriceHeal.updatedDates?.[0] || getLastTradingDay(today, 'NSE');
+      const scriptPath = path.join(process.cwd(), 'scripts', 'rebuild_portfolio_eod.mjs');
+      const child = fork(scriptPath, [`--from=${fromDate}`], { stdio: 'inherit' });
+      await new Promise((resolve) => child.on('exit', () => resolve()));
+    } catch (e) {
+      console.warn('[Self-Healing Service] Recent EOD cascade warning:', e.message);
+    }
   }
 
   console.log(`[Self-Healing Service] Completed scan. Healed FX dates: ${fxHeal.updated}, FX TXs: ${txHeal.updated}, Recalculated Holdings: ${txHeal.holdingsRecalculated}, Healed Current Prices: ${priceHeal.updated}, Healed Liabilities: ${liabHeal.healed}, NPS NAV Gaps: ${npsGapHeal.updated}, Historical Asset Prices: ${histPriceHeal.updated}, Active Holdings Price Series: ${holdingsPriceHistHeal.healed}, Index Synced: ${indexHeal.updated} (${indexHeal.latestAfter || '—'}), Healed SIP TXs: ${sipHeal.healed}`);

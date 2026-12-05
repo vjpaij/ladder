@@ -106,8 +106,11 @@ export default function OverviewView({ summary, holdings, liabilities, onNavigat
   const [eodLogs, setEodLogs] = useState([]);
   const [loadingEod, setLoadingEod] = useState(false);
   const eodDebounceRef = React.useRef(null);
+  const lastEodFetchAtRef = React.useRef(0);
 
-  const fetchEodLogs = React.useCallback(() => {
+  const fetchEodLogs = React.useCallback((isEventTriggered = false) => {
+    if (isEventTriggered && Date.now() - lastEodFetchAtRef.current < 2000) return;
+    lastEodFetchAtRef.current = Date.now();
     let url = `/api/daily-pnl?range=ALL&compact=true&maxPoints=150`;
     if (rangeFilter.type === 'ALL') {
       url = `/api/daily-pnl?range=ALL&compact=true&maxPoints=150`;
@@ -131,13 +134,13 @@ export default function OverviewView({ summary, holdings, liabilities, onNavigat
   }, [rangeFilter]);
 
   useEffect(() => {
-    fetchEodLogs();
+    fetchEodLogs(false);
   }, [fetchEodLogs]);
 
   useEffect(() => {
     const scheduleRefresh = () => {
       if (eodDebounceRef.current) clearTimeout(eodDebounceRef.current);
-      eodDebounceRef.current = setTimeout(() => fetchEodLogs(), 150);
+      eodDebounceRef.current = setTimeout(() => fetchEodLogs(true), 150);
     };
     window.addEventListener('ladder-data-updated', scheduleRefresh);
     return () => {

@@ -61,12 +61,14 @@ export function resolveCanonicalMarketCap(meta = {}, holding = {}) {
 let _canonicalCache = null;
 let _canonicalCacheExpiry = 0;
 let _canonicalInFlight = null;
+let _canonicalInFlightForce = false;
 const CANONICAL_TTL_MS = 60_000;
 
 export function invalidateCanonicalPortfolioCache() {
   _canonicalCache = null;
   _canonicalCacheExpiry = 0;
   _canonicalInFlight = null;
+  _canonicalInFlightForce = false;
 }
 
 registerCacheInvalidator('canonicalPortfolio', invalidateCanonicalPortfolioCache);
@@ -81,10 +83,11 @@ export async function computeCanonicalPortfolioSnapshot({ forceRefresh = false }
   if (!forceRefresh && _canonicalCache && now < _canonicalCacheExpiry) {
     return _canonicalCache;
   }
-  if (!forceRefresh && _canonicalInFlight) {
+  if (_canonicalInFlight && (!forceRefresh || _canonicalInFlightForce)) {
     return _canonicalInFlight;
   }
 
+  _canonicalInFlightForce = forceRefresh;
   _canonicalInFlight = (async () => {
     try {
       const [fxRate, holdings, categories, liabilities, allTxs, allDivs, dbMeta] = await Promise.all([

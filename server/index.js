@@ -139,7 +139,7 @@ app.use('/api', (req, res, next) => {
   res.setHeader('Expires', '0');
 
   const mutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method);
-  const domainWrite = /^\/(transactions|holdings|holding|add-investment|liabilities|dividends|sips|refresh-prices|refresh-navs|self-heal|database|cloud-backups|loan)(\/|$)/.test(req.path);
+  const domainWrite = /^\/(transactions|holdings|holding|add-investment|liabilities|dividends|sips|self-heal|database|cloud-backups|loan)(\/|$)/.test(req.path);
   if (mutating && domainWrite) {
     res.on('finish', () => {
       if (res.statusCode >= 200 && res.statusCode < 400) {

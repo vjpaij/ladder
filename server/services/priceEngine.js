@@ -67,36 +67,22 @@ export function buildCanonicalLivePriceMap({
 
   const isInStocksInvariant = !hasCategoryTransactionToday('in_stocks') &&
     ['NON_TRADING_DAY', 'PRE_MARKET'].includes(inStocksStatus.status);
+  const isUsStocksInvariant = !hasCategoryTransactionToday('us_stocks') &&
+    ['NON_TRADING_DAY', 'PRE_MARKET'].includes(usStocksStatus.status);
   const isMfInvariant = !hasCategoryTransactionToday('mutual_funds') &&
     ['NON_TRADING_DAY', 'PRE_MARKET'].includes(mfStatus.status);
   const isNpsInvariant = !hasCategoryTransactionToday('nps') &&
     ['NON_TRADING_DAY', 'PRE_MARKET'].includes(npsStatus.status);
 
   const histCache = historicalPricesCache || getHistoricalPricesMap();
-  let effectiveUsFx = fxRate || (getPersistedRate('USD_INR') || 1.0);
-
-  if (todayUsTxs.length === 0 && !isUsMarketOpen() && (usStocksStatus.status === 'NON_TRADING_DAY' || usStocksStatus.status === 'PRE_MARKET')) {
-    try {
-      const pastLogs = (pastEodLogs || []).filter(l => l.date < currentTodayStr).sort((a, b) => b.date.localeCompare(a.date));
-      if (pastLogs.length > 0 && pastLogs[0].us_stocks > 0) {
-        let totalUsdCurrent = 0;
-        holdings.filter(h => h.category_id === 'us_stocks' && Number(h.quantity) > 0).forEach(h => {
-          const liveQuote = liveQuoteCache.get(h.symbol);
-          const p = resolveHoldingPrice(h, liveQuote);
-          totalUsdCurrent += Number(h.quantity) * p;
-        });
-        if (totalUsdCurrent > 0) {
-          effectiveUsFx = pastLogs[0].us_stocks / totalUsdCurrent;
-        }
-      }
-    } catch (_) {}
-  }
+  const effectiveUsFx = fxRate || (getPersistedRate('USD_INR') || 1.0);
 
   const livePriceMap = {};
   holdings.forEach(h => {
     const liveQuote = liveQuoteCache.get(h.symbol);
     let price = resolveHoldingPrice(h, liveQuote);
     const isHoldingInvariant = (isInStocksInvariant && h.category_id === 'in_stocks') ||
+      (isUsStocksInvariant && h.category_id === 'us_stocks') ||
       (isMfInvariant && h.category_id === 'mutual_funds') ||
       (isNpsInvariant && h.category_id === 'nps');
     if (isHoldingInvariant) {
@@ -1269,18 +1255,23 @@ export async function refreshHoldingsPrices({ activeOnly = true, persistToDb = f
           const q = await fetchStockQuote(h.symbol);
           if (q && q.price > 0) {
             liveQuoteCache.set(h.symbol, q);
-            const updates = {
-              current_price: q.price,
-              day_change: q.dayChange,
-              day_change_pct: q.dayChangePct,
-              quote_date: q.quoteDate,
-              updated_at: new Date().toISOString()
-            };
-            updateCacheRow('holdings', h.id, updates);
-            if (persistToDb) {
-              await db.update('holdings', h.id, updates);
+            const hasChanged = Math.abs(Number(q.price) - (Number(h.current_price) || 0)) > 0.005 ||
+              h.quote_date !== q.quoteDate ||
+              Number(h.day_change) !== Number(q.dayChange);
+            if (hasChanged) {
+              const updates = {
+                current_price: q.price,
+                day_change: q.dayChange,
+                day_change_pct: q.dayChangePct,
+                quote_date: q.quoteDate,
+                updated_at: new Date().toISOString()
+              };
+              updateCacheRow('holdings', h.id, updates);
+              if (persistToDb) {
+                await db.update('holdings', h.id, updates);
+              }
+              updatedCount++;
             }
-            updatedCount++;
           }
         } catch (e) {
           console.warn(`[Sync] Failed to fetch US Stock ${h.symbol}:`, e.message);
@@ -1351,21 +1342,27 @@ export async function refreshHoldingsPrices({ activeOnly = true, persistToDb = f
                 quoteDate: bestQ.quoteDate
               });
 
-              const updates = {
-                current_price: newPrice,
-                nse_price: nseP,
-                bse_price: bseP,
-                day_change: bestQ.dayChange,
-                day_change_pct: bestQ.dayChangePct,
-                quote_date: bestQ.quoteDate,
-                updated_at: new Date().toISOString()
-              };
+              const hasChanged = Math.abs(newPrice - (Number(h.current_price) || 0)) > 0.01 ||
+                h.quote_date !== bestQ.quoteDate ||
+                Math.abs(nseP - (Number(h.nse_price) || 0)) > 0.01 ||
+                Math.abs(bseP - (Number(h.bse_price) || 0)) > 0.01;
+              if (hasChanged) {
+                const updates = {
+                  current_price: newPrice,
+                  nse_price: nseP,
+                  bse_price: bseP,
+                  day_change: bestQ.dayChange,
+                  day_change_pct: bestQ.dayChangePct,
+                  quote_date: bestQ.quoteDate,
+                  updated_at: new Date().toISOString()
+                };
 
-              updateCacheRow('holdings', h.id, updates);
-              if (persistToDb) {
-                await db.update('holdings', h.id, updates);
+                updateCacheRow('holdings', h.id, updates);
+                if (persistToDb) {
+                  await db.update('holdings', h.id, updates);
+                }
+                updatedCount++;
               }
-              updatedCount++;
             }
           } catch (e) {
             console.warn(`[Sync] Failed to fetch IN Stock ${h.symbol}:`, e.message);
@@ -1394,18 +1391,22 @@ export async function refreshHoldingsPrices({ activeOnly = true, persistToDb = f
               fiftyTwoWeekLow: q.fiftyTwoWeekLow,
               quoteDate: q.quoteDate
             });
-            const updates = {
-              current_price: q.nav,
-              day_change: q.dayChange,
-              day_change_pct: q.dayChangePct,
-              quote_date: q.quoteDate,
-              updated_at: new Date().toISOString()
-            };
-            updateCacheRow('holdings', h.id, updates);
-            if (persistToDb) {
-              await db.update('holdings', h.id, updates);
+            const hasChanged = Math.abs(Number(q.nav) - (Number(h.current_price) || 0)) > 0.0001 ||
+              h.quote_date !== q.quoteDate;
+            if (hasChanged) {
+              const updates = {
+                current_price: q.nav,
+                day_change: q.dayChange,
+                day_change_pct: q.dayChangePct,
+                quote_date: q.quoteDate,
+                updated_at: new Date().toISOString()
+              };
+              updateCacheRow('holdings', h.id, updates);
+              if (persistToDb) {
+                await db.update('holdings', h.id, updates);
+              }
+              updatedCount++;
             }
-            updatedCount++;
           }
         } catch (e) {
           console.warn(`[Sync] Failed to fetch MF ${h.symbol}:`, e.message);

@@ -34,12 +34,14 @@ const DISPLAY_NAMES = {
 let _summaryCache = null;
 let _summaryCacheExpiry = 0;
 let _summaryInFlightPromise = null;
+let _summaryInFlightForce = false;
 const SUMMARY_CACHE_TTL_MS = 60 * 1000;
 
 export function invalidateSummaryCache() {
   _summaryCache = null;
   _summaryCacheExpiry = 0;
   _summaryInFlightPromise = null;
+  _summaryInFlightForce = false;
 }
 
 registerCacheInvalidator('summary', invalidateSummaryCache);
@@ -50,10 +52,11 @@ export async function computeSummaryPayload(options = {}) {
   if (!forceRefresh && _summaryCache && nowMs < _summaryCacheExpiry) {
     return _summaryCache;
   }
-  if (!forceRefresh && _summaryInFlightPromise) {
+  if (_summaryInFlightPromise && (!forceRefresh || _summaryInFlightForce)) {
     return _summaryInFlightPromise;
   }
 
+  _summaryInFlightForce = forceRefresh;
   _summaryInFlightPromise = (async () => {
     try {
       const snapshot = await computeCanonicalPortfolioSnapshot({ forceRefresh });

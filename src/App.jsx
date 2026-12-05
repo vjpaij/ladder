@@ -102,12 +102,11 @@ function AuthenticatedApp() {
   };
 
   useEffect(() => {
-    let isFreshLogin = false;
     try {
-      isFreshLogin = sessionStorage.getItem('ladder_fresh_login') === '1';
       sessionStorage.removeItem('ladder_fresh_login');
     } catch {}
-    fetchDashboardData(false, isFreshLogin);
+    // Fast mount: read warm coalesced server snapshot immediately (<30ms) without forcing redundant double recompute
+    fetchDashboardData(false, false);
 
     // Defer background price auto-sync by 1.5s so initial dashboard render has 100% priority
     const loginRefreshTimer = setTimeout(() => {
@@ -248,17 +247,21 @@ function AuthenticatedApp() {
     try {
       const refreshRes = await axios.post('/api/refresh-prices', { trigger });
       if (refreshRes.data?.queued) {
-        // Background login sync runs asynchronously on the server; poll until completion then force-sync UI
-        for (let attempt = 0; attempt < 6; attempt++) {
-          await new Promise(resolve => setTimeout(resolve, 2500));
+        // Poll briefly until background login sync finishes, and only re-fetch dashboard if data changed
+        let updatedCount = 0;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 1500));
           try {
             const st = await axios.get('/api/refresh-prices/status');
+            updatedCount = Number(st.data?.updatedCount) || 0;
             if (!st.data?.active) break;
           } catch {
             break;
           }
         }
-        await fetchDashboardData(true, true);
+        if (updatedCount > 0) {
+          await fetchDashboardData(true, false);
+        }
       } else {
         await fetchDashboardData(true, true);
       }

@@ -62,13 +62,18 @@ function parseExcelDate(excelDate) {
 
 async function rebuildEod() {
   const incrementalMode = process.argv.includes('--incremental');
+  const fromArg = process.argv.find(a => a.startsWith('--from='));
+  const fromDate = fromArg ? fromArg.split('=')[1]?.trim() : null;
+  const skipHeal = process.argv.includes('--no-heal');
   initDatabase();
   // Force fresh NPS NAV data by clearing stale Protean/historical caches.
   // This prevents T+1 publication lag from persisting stale carry-forward NAVs.
   clearProteanCache();
   try {
-    await syncRecentNpsEodValuations();
-    await healRecentHistoricalPrices({ triggerEodSync: false });
+    if (!skipHeal) {
+      await syncRecentNpsEodValuations();
+      await healRecentHistoricalPrices({ triggerEodSync: false });
+    }
   } catch (err) {
     console.warn('[EOD Rebuild] Auto-sync warning:', err.message);
   }
@@ -80,14 +85,16 @@ async function rebuildEod() {
   // dates after its latest record. Full mode remains available for explicit
   // backfills and past-dated transaction cascades.
   let baseLogs = [];
-  if (incrementalMode && fs.existsSync(EOD_FILE)) {
+  if ((incrementalMode || fromDate) && fs.existsSync(EOD_FILE)) {
     const existingLogs = JSON.parse(fs.readFileSync(EOD_FILE, 'utf-8'));
     if (!Array.isArray(existingLogs) || existingLogs.length === 0) {
       throw new Error('Incremental EOD rebuild refused: existing history is empty or invalid.');
     }
     const seenDates = new Set();
+    const preserved = [];
     for (const log of existingLogs) {
       const date = String(log?.date || '');
+      if (fromDate && date >= fromDate) continue;
       const assets = Number(log?.total_assets ?? log?.total_assets_inr);
       const wealth = Number(log?.wealth ?? log?.total_wealth ?? log?.net_worth_inr);
       const debt = Number(log?.debt ?? log?.total_liabilities_inr ?? ((Number(log?.loan) || 0) + (Number(log?.credits) || 0)));
@@ -99,9 +106,10 @@ async function rebuildEod() {
         throw new Error(`Incremental EOD rebuild refused: existing history failed integrity validation at ${date || '(unknown date)'}.`);
       }
       seenDates.add(date);
+      preserved.push(log);
     }
-    baseLogs = existingLogs.slice().sort((a, b) => a.date.localeCompare(b.date));
-    console.log(`[EOD Rebuild] Incremental mode preserving ${baseLogs.length} verified history rows through ${baseLogs.at(-1).date}.`);
+    baseLogs = preserved.sort((a, b) => a.date.localeCompare(b.date));
+    console.log(`[EOD Rebuild] ${fromDate ? `From ${fromDate}` : 'Incremental mode'} preserving ${baseLogs.length} verified history rows through ${baseLogs.at(-1)?.date || '(none)'}.`);
   }
 
   if (baseLogs.length === 0 && fs.existsSync(EXCEL_FILE)) {
