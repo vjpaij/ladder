@@ -907,19 +907,20 @@ router.get('/holding/:holdingId/detail', authenticateToken, async (req, res) => 
           const hpDates = Object.keys(histPrices).sort();
           
           if (splitMultiplier > 1) {
-            // Search backwards from the recorded transaction date to identify the true market ex-date where historical prices dropped
+            // Search backwards up to 21 days for a true sustained exchange ex-date regime drop
+            // (ignoring single-day non-trading glitches that bounce right back on the next bar).
             for (let i = hpDates.length - 1; i >= 1; i--) {
               if (hpDates[i] > t.date) continue;
-              // Allow searching back up to 365 days from the recorded transaction date
               const daysDiff = (new Date(t.date).getTime() - new Date(hpDates[i]).getTime()) / (1000 * 3600 * 24);
-              if (daysDiff > 365) break;
+              if (daysDiff > 21) break;
 
               const prevP = Number(histPrices[hpDates[i - 1]]) || 0;
               const curP = Number(histPrices[hpDates[i]]) || 0;
-              if (prevP > 0 && curP > 0) {
+              const nextP = (i + 1 < hpDates.length) ? (Number(histPrices[hpDates[i + 1]]) || curP) : curP;
+              const isSustainedPostLevel = prevP > 0 && nextP <= prevP * 0.85;
+              if (prevP > 0 && curP > 0 && isSustainedPostLevel) {
                 const dropRatio = curP / prevP;
                 const expectedDrop = 1 / splitMultiplier;
-                // For explicitly known splits, require 20% tolerance. For BONUS, accept drop matching ratio within 20% or drop >= 15%
                 if (t.type === 'SPLIT' && match) {
                   if (Math.abs(dropRatio - expectedDrop) / expectedDrop <= 0.20) {
                     exDate = hpDates[i];

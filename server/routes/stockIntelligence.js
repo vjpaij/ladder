@@ -535,11 +535,23 @@ async function reconcileActionPlanWithLiveHoldings(plan) {
       const cmp = resolveHoldingPrice(h, quote) || sl.cmp || Number(h.current_price) || 0;
       const avg = Number(h.avg_buy_price) || sl.avgBuyPrice || cmp;
       const targetSlPrice = Number(sl.targetSlPrice) || 0;
-      const isBreached = sl.tier === 'INITIAL_10PCT'
+      const isProfitLockTier = String(sl.tier || '').startsWith('PROFIT_LOCK');
+      const isBreached = (sl.tier === 'INITIAL_10PCT' || isProfitLockTier)
         ? (cmp > 0 && targetSlPrice > 0 && cmp <= targetSlPrice)
         : Boolean(sl.isBreached && cmp > 0 && targetSlPrice > 0 && cmp <= targetSlPrice);
       const distanceToSlPct = cmp > 0 && targetSlPrice > 0 ? Number((((cmp - targetSlPrice) / cmp) * 100).toFixed(2)) : 0;
       const pnlPct = avg > 0 && cmp > 0 ? Number((((cmp - avg) / avg) * 100).toFixed(2)) : sl.pnlPct;
+      const activeGtt = Number(sl.activeGttPrice) || 0;
+      const isActiveGttInvalid = !isBreached && activeGtt > 0 && cmp > 0 && activeGtt >= cmp;
+      const resolvedGttStatus = isBreached
+        ? 'STOP_BREACHED_SELL_NOW'
+        : (isActiveGttInvalid && sl.gttStatus === 'UP_TO_DATE' ? 'ACTION_REQUIRED_AMEND' : sl.gttStatus);
+      const resolvedGttLabel = isBreached
+        ? 'STOP BREACHED — SELL NOW'
+        : (isActiveGttInvalid && sl.gttStatus === 'UP_TO_DATE' ? 'AMEND GTT DOWN (INVALID ABOVE CMP)' : sl.gttStatusLabel);
+      const resolvedGttBadge = isBreached
+        ? 'rose'
+        : (isActiveGttInvalid && sl.gttStatus === 'UP_TO_DATE' ? 'amber' : sl.gttStatusBadge);
 
       acc.push({
         ...sl,
@@ -552,10 +564,10 @@ async function reconcileActionPlanWithLiveHoldings(plan) {
         slBufferPct: distanceToSlPct,
         isBreached,
         isNearSl: isBreached || (distanceToSlPct <= 3.0 && distanceToSlPct >= 0),
-        gttStatus: isBreached ? 'STOP_BREACHED_SELL_NOW' : sl.gttStatus,
-        gttStatusLabel: isBreached ? 'STOP BREACHED — SELL NOW' : sl.gttStatusLabel,
-        gttStatusBadge: isBreached ? 'rose' : sl.gttStatusBadge,
-        isActionRequired: isBreached ? true : sl.isActionRequired
+        gttStatus: resolvedGttStatus,
+        gttStatusLabel: resolvedGttLabel,
+        gttStatusBadge: resolvedGttBadge,
+        isActionRequired: isBreached || isActiveGttInvalid ? true : sl.isActionRequired
       });
       return acc;
     }, []);

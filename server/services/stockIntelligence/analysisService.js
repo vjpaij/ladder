@@ -209,22 +209,53 @@ function deriveLogicalTrimQuantity({
  * Tracks recent sales dynamically from ledger; when Tranche 1 is completed and Tranche 2 is not breached,
  * suggested action is to HOLD core position with 0 sales.
  */
+/**
+ * Resolves the canonical stop-loss trigger price for proven winners (>= +15% profit cushion).
+ * Keeps M6 30W-SMA exits intact when 30W-SMA has already climbed past profit lock, while
+ * guaranteeing winners never drop to a losing stop-loss below average cost when 30W-SMA lags.
+ */
+export function resolveWinnerStopTarget({ cmp = 0, avg = 0, sma30 = 0, atrFloor = 0, t1Trigger = 0, pnlPct = 0 } = {}) {
+  const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
+  const trendFloor = sma30 > 0 ? round2(sma30) : (t1Trigger > 0 ? round2(t1Trigger) : (atrFloor > 0 ? round2(atrFloor) : round2(avg * 1.05)));
+  if (avg <= 0) return trendFloor;
+
+  // Capital & profit protection floors:
+  // - Established Winner (+15% to <30%): minimum Breakeven Capital Lock (+1% statutory cushion above avg)
+  // - Strong Winner (>= +30%): minimum +15% Profit Lock above avg
+  const profitLockFloor = pnlPct >= 30 ? round2(avg * 1.15) : round2(avg * 1.01);
+  let target = Math.max(trendFloor, profitLockFloor);
+
+  // When 30W-SMA still lags below average buy cost (e.g., fast Stage 2 winners bought recently),
+  // anchor to the entry-anchored ATR trailing floor bounded to at least -15% below CMP
+  // so GTT stops never sit 30-50% below CMP and below purchase cost.
+  if (sma30 > 0 && sma30 < avg && atrFloor > 0 && cmp > 0) {
+    const cappedAtr = Math.min(round2(atrFloor), round2(cmp * 0.85));
+    target = Math.max(target, cappedAtr);
+  }
+  return round2(target);
+}
+
 function buildStagedExitPlan({ holding, currentPrice, sma30Week, chandelierStopPrice, trailingFloorPrice, state, action, isRecentBuy, pnlFromLatestBuyPct, suggestedSellQuantity, sizingRatio, sizingMethod, ledgerAudit }) {
   const currentQty = Number(holding.quantity) || 0;
   const avgBuyPrice = Number(holding.avg_buy_price || holding.avgBuyPrice || holding.costBasis) || 0;
   const initialFlashStop = avgBuyPrice > 0 ? Number((avgBuyPrice * 0.90).toFixed(2)) : 0;
   const weeklyStopPrice = avgBuyPrice > 0 ? Number((avgBuyPrice * 0.92).toFixed(2)) : 0;
   const stopFloor = Number(trailingFloorPrice || chandelierStopPrice) || 0;
-  const sma30Trigger = Number(sma30Week) > 0 ? Number(Number(sma30Week).toFixed(2)) : (stopFloor > 0 ? Number(stopFloor.toFixed(2)) : Number(currentPrice));
+  const sma30Num = Number(sma30Week) || 0;
+  const pnlNum = Number(pnlFromLatestBuyPct) || 0;
 
   // M6 Empirical Rule: Unproven positions (< +15% gain) defend 100% capital with -10% flash / -8% weekly stop.
-  // Proven winners (>= +15% gain) hold 100% until 2 consecutive completed weekly closes below 30-week SMA.
-  const hasProfitCushion = avgBuyPrice <= 0 || (pnlFromLatestBuyPct !== null && pnlFromLatestBuyPct !== undefined && Number(pnlFromLatestBuyPct) >= 15);
+  // Proven winners (>= +15% gain) hold 100% until 30w-SMA trend break or capital/profit lock floor.
+  const hasProfitCushion = avgBuyPrice <= 0 || (pnlFromLatestBuyPct !== null && pnlFromLatestBuyPct !== undefined && pnlNum >= 15);
+  const winnerTrigger = hasProfitCushion
+    ? resolveWinnerStopTarget({ cmp: currentPrice, avg: avgBuyPrice, sma30: sma30Num, atrFloor: stopFloor, pnlPct: pnlNum })
+    : 0;
+  const sma30Trigger = sma30Num > 0 ? Number(sma30Num.toFixed(2)) : (stopFloor > 0 ? Number(stopFloor.toFixed(2)) : Number(currentPrice));
   const isFullExit = state === 'FULL_EXIT_CANDIDATE' || action === 'FULL_EXIT';
   const isRetestHold = action === 'ACCUMULATION_RETEST';
 
   const triggerPrice1 = hasProfitCushion
-    ? sma30Trigger
+    ? winnerTrigger
     : (initialFlashStop > 0 ? initialFlashStop : (stopFloor || currentPrice));
 
   const tranche1Triggered = !isRetestHold && (isFullExit || (hasProfitCushion ? false : (currentPrice <= triggerPrice1)));
@@ -424,17 +455,15 @@ export function buildStockAnalyses(holdings, historicalPriceMap, { today, backte
     const hTxs = getHoldingTxs(holding);
     const openLots = calculateOpenLots(holding, hTxs);
     const earliestOpenLotDate = openLots[0]?.date || null;
+    const sortedCorpTxs = hTxs
+      .filter(t => ['BONUS', 'SPLIT', 'DEMERGER'].includes(String(t.type || '').toUpperCase()) && Number(t.quantity) > 0)
+      .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+    const latestCorpActionTx = sortedCorpTxs.at(-1) || null;
+    const hasPostLotCorpAction = Boolean(earliestOpenLotDate && sortedCorpTxs.some(t => (t.date || '') >= earliestOpenLotDate));
+
     const buyTxs = hTxs.filter(t => ['BUY', 'INVESTMENT', 'INVESTMENT (SIP)'].includes(t.type)).sort((a,b) => (a.date || '').localeCompare(b.date || ''));
     const firstBuyDate = earliestOpenLotDate || buyTxs[0]?.date || null;
     const latestBuy = buyTxs.at(-1);
-    const entryPrice = Number(openLots[0]?.price) || Number(holding.avg_buy_price) || Number(latestBuy?.price) || 0;
-    const trend = analyzeTechnicalTrend(raw, {
-      today,
-      candleMapList: candleList,
-      entryDate: firstBuyDate,
-      entryPrice,
-      listingDate: meta?.listing_date || holding.listing_date
-    });
     const quantity = Number(holding.quantity) || 0;
     const isUs = targetCategory === 'us_stocks';
     const currency = isUs ? 'USD' : 'INR';
@@ -443,6 +472,21 @@ export function buildStockAnalyses(holdings, historicalPriceMap, { today, backte
     const nativeCurrentValue = quantity * nativeCurrentPrice;
     const hDivs = getHoldingDivs(holding);
     const nativeInvestedValue = isUs ? openCostBasisINR(holding, hTxs, { inrConversion: false }) : (Number(holding.investedValueINR) || openCostBasisINR(holding, hTxs));
+    const postBonusAvgBuy = quantity > 0 && nativeInvestedValue > 0
+      ? Number((nativeInvestedValue / quantity).toFixed(4))
+      : (Number(holding.avg_buy_price) || 0);
+    // When BONUS/SPLIT occurred after initial purchase, openLots[0].price retains pre-bonus cost while
+    // historical prices are split/bonus-adjusted; anchor trend evaluation to post-action adjusted cost basis.
+    const entryPrice = hasPostLotCorpAction
+      ? (postBonusAvgBuy || Number(holding.avg_buy_price) || 0)
+      : (Number(openLots[0]?.price) || postBonusAvgBuy || Number(holding.avg_buy_price) || Number(latestBuy?.price) || 0);
+    const trend = analyzeTechnicalTrend(raw, {
+      today,
+      candleMapList: candleList,
+      entryDate: firstBuyDate,
+      entryPrice,
+      listingDate: meta?.listing_date || holding.listing_date
+    });
     const currentValueINR = isUs ? (Number(holding.current_value_inr) || (nativeCurrentValue * (Number(holding.fx_rate) || 94.96))) : nativeCurrentValue;
     const investedValueINR = isUs ? (Number(holding.invested_amount_inr) || openCostBasisINR(holding, hTxs, { inrConversion: true })) : nativeInvestedValue;
 
@@ -527,6 +571,11 @@ export function buildStockAnalyses(holdings, historicalPriceMap, { today, backte
       historyQuoteGapPct,
       latestStoredClose: prices.at(-1)?.close ?? null,
       historyAgeDays,
+      latestCorpAction: latestCorpActionTx ? {
+        type: String(latestCorpActionTx.type || '').toUpperCase(),
+        date: latestCorpActionTx.date,
+        quantity: Number(latestCorpActionTx.quantity) || 0
+      } : null,
       fundamentals: funds,
       ruleVersion: STOCK_EXIT_RULE_VERSION
     };
@@ -548,7 +597,13 @@ export function buildStockAnalyses(holdings, historicalPriceMap, { today, backte
     const buyTxs = holdingTxs.filter(t => ['BUY', 'INVESTMENT', 'INVESTMENT (SIP)'].includes(t.type)).sort((a,b) => (a.date || '').localeCompare(b.date || ''));
     const latestBuy = buyTxs.at(-1);
     const latestBuyDate = latestBuy?.date || null;
-    const latestBuyPrice = Number(latestBuy?.price) || Number(holdingRow.avg_buy_price) || Number(item.avgBuyPrice) || item.currentPrice;
+    const rawLatestBuyPrice = Number(latestBuy?.price) || Number(holdingRow.avg_buy_price) || Number(item.avgBuyPrice) || item.currentPrice;
+    const hasCorpActionAfterLatestBuy = Boolean(
+      latestBuyDate && item.latestCorpAction?.date && item.latestCorpAction.date >= latestBuyDate
+    );
+    const latestBuyPrice = hasCorpActionAfterLatestBuy
+      ? (Number(item.avgBuyPrice) || Number(holdingRow.avg_buy_price) || rawLatestBuyPrice)
+      : rawLatestBuyPrice;
     const pnlFromLatestBuyPct = latestBuyPrice > 0 ? Number(((item.currentPrice / latestBuyPrice - 1) * 100).toFixed(2)) : 0;
     const hasKnownCostBasis = Boolean(latestBuy?.price || Number(holdingRow.avg_buy_price) > 0 || Number(item.avgBuyPrice) > 0);
     const overallAvgPrice = Number(item.avgBuyPrice) || Number(holdingRow.avg_buy_price) || latestBuyPrice;
@@ -855,13 +910,16 @@ export function resolveCanonicalGttOrder(a, activeGtt = null) {
   let badgeColor = 'amber';
 
   if (hasProfitCushion) {
-    targetSlPrice = sma30 > 0 ? sma30 : (t1Trigger > 0 ? t1Trigger : (atrFloor > 0 ? atrFloor : round2(avg * 1.05)));
-    trancheStage = '30W-SMA TREND EXIT (100%)';
+    targetSlPrice = resolveWinnerStopTarget({ cmp, avg, sma30, atrFloor, t1Trigger, pnlPct });
+    const isProfitLocked = sma30 > 0 && targetSlPrice > sma30 + 0.05;
+    trancheStage = isProfitLocked ? 'PROFIT LOCK / TRAILING (100%)' : '30W-SMA TREND EXIT (100%)';
     tier = 'SMA30_TREND_EXIT';
-    action = 'AMEND GTT SL -> 30W-SMA (100%)';
+    action = isProfitLocked ? 'SET GTT SL -> PROFIT LOCK (100%)' : 'AMEND GTT SL -> 30W-SMA (100%)';
     actionType = 'AMEND_CORE_RUNNER';
     badgeColor = 'cyan';
-    reason = `Winner (+${pnlPct.toFixed(1)}%): Protect 100% (${targetQty} shs) at 30W-SMA (₹${targetSlPrice.toFixed(2)}); exit only on 2 consecutive weekly closes below SMA.`;
+    reason = isProfitLocked
+      ? `Winner (+${pnlPct.toFixed(1)}%): Protect 100% (${targetQty} shs) at ₹${targetSlPrice.toFixed(2)} (+${(((targetSlPrice - avg) / avg) * 100).toFixed(1)}% above avg ₹${avg.toFixed(2)}; 30W-SMA lags at ₹${sma30.toFixed(2)}).`
+      : `Winner (+${pnlPct.toFixed(1)}%): Protect 100% (${targetQty} shs) at 30W-SMA (₹${targetSlPrice.toFixed(2)}); exit only on 2 consecutive weekly closes below SMA.`;
   } else {
     targetSlPrice = t1Trigger > 0 ? t1Trigger : round2(avg * 0.90);
     trancheStage = 'CAPITAL DEFENSE (100%)';
@@ -874,10 +932,17 @@ export function resolveCanonicalGttOrder(a, activeGtt = null) {
 
   const activeGttPrice = activeGtt && Number(activeGtt.triggerPrice) > 0 ? round2(Number(activeGtt.triggerPrice)) : null;
   const activeGttQty = activeGtt && Number(activeGtt.targetQty) > 0 ? Number(activeGtt.targetQty) : null;
+  const setAtDate = activeGtt?.setAt ? String(activeGtt.setAt).slice(0, 10) : null;
+  const hasPostGttCorpAction = Boolean(
+    activeGttPrice !== null && a.latestCorpAction?.date && (!setAtDate || a.latestCorpAction.date >= setAtDate)
+  );
+  const isActiveGttInvalidAboveCmp = Boolean(
+    activeGttPrice !== null && cmp > 0 && activeGttPrice >= cmp && targetSlPrice < cmp
+  );
   const isTierTransition = (tier === 'SMA30_TREND_EXIT' && activeGtt?.tier !== 'SMA30_TREND_EXIT');
 
-  // Ratchet forward on 30w-SMA upgrades without letting unproven stops creep down
-  if (!isTierTransition && cmp > 0 && targetSlPrice < cmp) {
+  // Ratchet forward on valid below-CMP GTTs without letting stale/pre-bonus triggers above CMP block amendment
+  if (!isTierTransition && !isActiveGttInvalidAboveCmp && !hasPostGttCorpAction && cmp > 0 && targetSlPrice < cmp) {
     if (activeGttPrice !== null && targetSlPrice < activeGttPrice && activeGttPrice < cmp) {
       targetSlPrice = activeGttPrice;
     }
@@ -899,7 +964,7 @@ export function resolveCanonicalGttOrder(a, activeGtt = null) {
     isActionRequired = true;
     action = 'EXECUTE 100% EXIT NOW';
     reason = `FULL EXIT TRIGGERED: Exit 100% (${targetQty} shs) at CMP ₹${cmp.toFixed(2)} (trigger ₹${targetSlPrice.toFixed(2)}, matches Sell Analysis).`;
-  } else if (hasProfitCushion && isPriceBelowTrigger) {
+  } else if (hasProfitCushion && isPriceBelowTrigger && sma30 > 0 && cmp <= sma30) {
     // Mid-week dip below 30w-SMA not yet confirmed on 2 Friday closes
     gttStatus = 'WATCH_WEEKLY_CLOSE';
     gttStatusLabel = 'WATCH (AWAIT 2-WK CLOSE)';
@@ -911,14 +976,24 @@ export function resolveCanonicalGttOrder(a, activeGtt = null) {
     gttStatusLabel = 'ACTION: SET NEW GTT';
     gttStatusBadge = 'amber';
     isActionRequired = true;
+  } else if (hasPostGttCorpAction || isActiveGttInvalidAboveCmp) {
+    slDelta = round2(targetSlPrice - activeGttPrice);
+    slDeltaPct = round2(((targetSlPrice - activeGttPrice) / activeGttPrice) * 100);
+    gttStatus = 'ACTION_REQUIRED_AMEND';
+    gttStatusLabel = hasPostGttCorpAction ? `RE-SET GTT (POST-${a.latestCorpAction.type})` : 'AMEND GTT (> CMP)';
+    gttStatusBadge = 'amber';
+    isActionRequired = true;
+    reason = hasPostGttCorpAction
+      ? `${a.latestCorpAction.type} adjustment (${a.latestCorpAction.date}): Broker GTT ₹${activeGttPrice.toFixed(2)} is stale/pre-${a.latestCorpAction.type}; update to ₹${targetSlPrice.toFixed(2)} for ${targetQty} shs.`
+      : `Broker GTT trigger ₹${activeGttPrice.toFixed(2)} sits at/above CMP ₹${cmp.toFixed(2)}; re-set GTT to ₹${targetSlPrice.toFixed(2)} for ${targetQty} shs.`;
   } else if (isTierTransition && Math.abs(targetSlPrice - activeGttPrice) > 1) {
     slDelta = round2(targetSlPrice - activeGttPrice);
     slDeltaPct = round2(((targetSlPrice - activeGttPrice) / activeGttPrice) * 100);
     gttStatus = 'ACTION_REQUIRED_AMEND';
-    gttStatusLabel = 'AMEND GTT (-> 30W-SMA)';
+    gttStatusLabel = (sma30 > 0 && targetSlPrice > sma30 + 0.05) ? 'AMEND GTT (PROFIT LOCK)' : 'AMEND GTT (-> 30W-SMA)';
     gttStatusBadge = 'cyan';
     isActionRequired = true;
-    reason = `Graduated to Winner (+${pnlPct.toFixed(1)}%): Update GTT from ₹${activeGttPrice.toFixed(2)} to 30W-SMA ₹${targetSlPrice.toFixed(2)} (100% · ${targetQty} shs).`;
+    reason = `Graduated to Winner (+${pnlPct.toFixed(1)}%): Update GTT from ₹${activeGttPrice.toFixed(2)} to ₹${targetSlPrice.toFixed(2)} (100% · ${targetQty} shs).`;
   } else if (targetSlPrice >= round2(activeGttPrice * 1.005) || (activeGttQty !== null && activeGttQty !== targetQty)) {
     slDelta = round2(targetSlPrice - activeGttPrice);
     slDeltaPct = round2(((targetSlPrice - activeGttPrice) / activeGttPrice) * 100);

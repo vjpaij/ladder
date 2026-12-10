@@ -847,3 +847,77 @@ test('Rule 16: Blended 3M/6M RS Velocity, 50% Extended Runner Tranche 1, M6 -10%
   assert.equal(rows[1][0], 'BUY (50% TRANCHE 1)');
   assert.equal(rows[2][0], 'AMEND GTT SL');
 });
+
+test('Rule 17: Winner Profit-Lock GTT prevents lagged 30w-SMA stops below cost & Bonus corp actions normalize cost and invalidate pre-bonus GTTs', async () => {
+  const { resolveCanonicalGttOrder, resolveWinnerStopTarget } = await import('./analysisService.js');
+
+  // 1a. Winner +35% where lagged 30w-SMA (65) sits far below avg (100): must lock profit (>= 115), never -35% below avg
+  const lock35 = resolveWinnerStopTarget({ pnlPct: 35, avg: 100, cmp: 135, sma30: 65, atrFloor: 118 });
+  assert.ok(lock35 >= 115 && lock35 < 135, `Winner +35% profit lock (${lock35}) must be >= 115 and < 135 even when sma30=65`);
+
+  // 1b. Winner +20% where lagged 30w-SMA (65) sits far below avg (100): must protect at least breakeven + 1% (>= 101)
+  const lock20 = resolveWinnerStopTarget({ pnlPct: 20, avg: 100, cmp: 120, sma30: 65, atrFloor: 108 });
+  assert.ok(lock20 >= 101 && lock20 < 120, `Winner +20% profit lock (${lock20}) must be >= 101 and < 120 even when sma30=65`);
+
+  // 1c. Deep multibagger where 30w-SMA is ALREADY above avg (Rule 13 normal trend-ride) still tracks 30w-SMA directly
+  const trend100 = resolveWinnerStopTarget({ pnlPct: 100, avg: 100, cmp: 200, sma30: 165, atrFloor: 170 });
+  assert.equal(trend100, 165, 'When 30w-SMA >= profit-lock floor, M6 Rule 13 keeps pure 30w-SMA ride');
+
+  // 2. Full buildStockAnalyses parity: recovery rally (+34%) with depressed 30w-SMA
+  const sym = 'WINLOCK';
+  const baseDates = Object.keys(weekdays(220, '2025-01-01')).sort();
+  const winPrices = {};
+  baseDates.forEach((d, idx) => {
+    winPrices[d] = idx < 170 ? 60 : Number((60 + (idx - 169) * 1.5).toFixed(2));
+  });
+  const winToday = baseDates.at(-1);
+  const winBuyDate = baseDates[195];
+  const winAvg = winPrices[winBuyDate];
+  const winCmp = Number((winAvg * 1.35).toFixed(2));
+  winPrices[winToday] = winCmp;
+
+  const [winAnalysis] = buildStockAnalyses(
+    [{ id: 'h_winlock', symbol: sym, name: 'Win Lock Ltd', category_id: 'in_stocks', quantity: 50, current_price: winCmp, avg_buy_price: winAvg, investedValueINR: winAvg * 50 }],
+    { [sym]: winPrices },
+    { today: winToday, transactions: [{ holding_id: 'h_winlock', symbol: sym, date: winBuyDate, type: 'BUY', quantity: 50, price: winAvg, total_amount: winAvg * 50 }], fundamentalsMap: { [sym]: { status: 'AVAILABLE', opmTrendDirection: 'EXPANDING' } } }
+  );
+  const winGtt = resolveCanonicalGttOrder(winAnalysis, null);
+  assert.ok(winGtt.targetSlPrice >= winAvg * 1.15, `GTT (${winGtt.targetSlPrice}) must lock >= +15% above avg (${(winAvg * 1.15).toFixed(2)}), not lagged SMA (${winAnalysis.sma30Week})`);
+  assert.equal(winGtt.targetSlPrice, winAnalysis.stagedExitPlan.tranche1.triggerPrice, 'Sell Analysis and GTT must match identically');
+
+  // 3. Post-BONUS corporate action normalization & stale pre-bonus GTT invalidation (TECHM pattern)
+  const bonusDates = Object.keys(weekdays(220, '2025-01-01')).sort();
+  const bonusPrices = {};
+  bonusDates.forEach((d, idx) => {
+    bonusPrices[d] = Number((880 + Math.sin(idx / 8) * 35).toFixed(2));
+  });
+  const bToday = bonusDates.at(-1);
+  const bBuyDate = bonusDates[100];
+  const bBonusDate = bonusDates[210];
+  const bCmp = 948;
+  bonusPrices[bToday] = bCmp;
+  const postBonusAvg = 899.18;
+
+  const [bonusAnalysis] = buildStockAnalyses(
+    [{ id: 'h_bonus', symbol: 'BONUSTEST', name: 'Bonus Test Ltd', category_id: 'in_stocks', quantity: 218, current_price: bCmp, avg_buy_price: postBonusAvg, investedValueINR: postBonusAvg * 218 }],
+    { BONUSTEST: bonusPrices },
+    {
+      today: bToday,
+      transactions: [
+        { holding_id: 'h_bonus', symbol: 'BONUSTEST', date: bBuyDate, type: 'BUY', quantity: 109, price: 1798.36, total_amount: 1798.36 * 109 },
+        { holding_id: 'h_bonus', symbol: 'BONUSTEST', date: bBonusDate, type: 'BONUS', quantity: 109, price: 0, total_amount: 0 }
+      ],
+      fundamentalsMap: { BONUSTEST: { status: 'AVAILABLE', opmTrendDirection: 'STABLE' } }
+    }
+  );
+  assert.ok(bonusAnalysis.avgBuyPrice < 950, `Post-bonus avgBuyPrice (${bonusAnalysis.avgBuyPrice}) must reflect split-adjusted cost (~899.18), not pre-bonus 1798.36`);
+  assert.equal(bonusAnalysis.latestCorpAction?.type, 'BONUS', 'Must detect BONUS corporate action from ledger');
+  assert.ok(bonusAnalysis.trailingFloorPrice < bCmp, `trailingFloorPrice (${bonusAnalysis.trailingFloorPrice}) must sit below CMP (${bCmp})`);
+
+  const stalePreBonusGtt = { triggerPrice: 1654.5, setAt: `${bonusDates[200]}T10:00:00.000Z`, qty: 109 };
+  const amendedGtt = resolveCanonicalGttOrder(bonusAnalysis, stalePreBonusGtt);
+  assert.equal(amendedGtt.gttStatus, 'ACTION_REQUIRED_AMEND', 'Pre-bonus GTT sitting above post-bonus CMP must require amendment');
+  assert.equal(amendedGtt.isActionRequired, true);
+  assert.equal(amendedGtt.targetQty, 218);
+  assert.ok(amendedGtt.targetSlPrice < bCmp, `Post-bonus GTT (${amendedGtt.targetSlPrice}) must sit below CMP (${bCmp})`);
+});

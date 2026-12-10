@@ -161326,5 +161326,28 @@
     "total_wealth": 19874214.4,
     "daily_pnl": 107458.74,
     "pnl_pct": 0.54
+  },
+  {
+    "date": "2026-12-10",
+    "hdfc": 10582.54,
+    "indusind": 9890.5,
+    "idfc": 1809468.78,
+    "rbl": 20960,
+    "sbi": 1367.05,
+    "federal": 0,
+    "savings": 1852268.87,
+    "mutual_funds": 4774726.3,
+    "indian_stocks": 10381562.36,
+    "us_stocks": 1607334.47,
+    "nps": 558830.73,
+    "epf": 4919489,
+    "loan": 4365966,
+    "credits": 5318.2,
+    "debt": 4371284.2,
+    "total_assets": 24094211.73,
+    "wealth": 19722927.53,
+    "total_wealth": 19722927.53,
+    "daily_pnl": -151286.87,
+    "pnl_pct": -0.76
   }
 ]

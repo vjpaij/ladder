@@ -176,7 +176,8 @@ export function validateAndHealStockData(holdings = [], priceMap = {}, transacti
     }
   }
 
-  const accurateCount = activeEquities.length - anomaliesDetected.length;
+  const uniqueAnomalySymbols = new Set(anomaliesDetected.map(a => a.symbol).filter(Boolean));
+  const accurateCount = Math.max(0, activeEquities.length - uniqueAnomalySymbols.size);
   const healthScore = activeEquities.length > 0
     ? Number(((accurateCount / activeEquities.length) * 100).toFixed(1))
     : 100.0;
