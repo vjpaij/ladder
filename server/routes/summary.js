@@ -9,7 +9,7 @@ import { getHistoricalFxRate, getPersistedRate } from '../services/fxRateStore.j
 import { getHistoricalPricesMap } from '../services/historicalPriceStore.js';
 import { calculateXirr, calculateAbsoluteReturn } from '../services/xirrCalculator.js';
 import { computeHoldingValueINR, computePortfolioValuation } from '../services/portfolioCalculator.js';
-import { getTodayIST, getYesterdayIST, isAnyMarketOpen, isIndianMarketOpen, isUsMarketOpen, isTradingDay, getAssetSessionStatus } from '../services/marketCalendar.js';
+import { getTodayIST, getYesterdayIST, getLastTradingDay, isAnyMarketOpen, isIndianMarketOpen, isUsMarketOpen, isTradingDay, getAssetSessionStatus } from '../services/marketCalendar.js';
 import { checkAndTriggerMissedEodRebuild } from '../services/eodSync.js';
 import { authenticateToken } from '../middleware/auth.js';
 import { computeCanonicalPortfolioSnapshot } from '../services/canonicalPortfolioEngine.js';
@@ -429,44 +429,102 @@ export async function computeSummaryPayload(options = {}) {
     let yesterdayLog = null;
 
     try {
-      {
-        const eodLogs = _getCalendarEodLogs();
-        const pastLogs = (eodLogs || []).filter(l => l.date < todayStr).sort((a, b) => b.date.localeCompare(a.date));
-        if (pastLogs.length > 0) {
-          yesterdayLog = pastLogs[0];
-          yesterdayWealth = pastLogs[0].total_wealth !== undefined ? pastLogs[0].total_wealth : pastLogs[0].wealth;
-          yesterdayAssets = pastLogs[0].total_assets !== undefined ? pastLogs[0].total_assets : (yesterdayWealth + (pastLogs[0].debt || 0));
-          if (pastLogs[0].date < getYesterdayIST()) {
-            checkAndTriggerMissedEodRebuild({ waitForCompletion: false }).catch(() => {});
+      const eodLogs = _getCalendarEodLogs();
+      const pastDiskLogs = (eodLogs || [])
+        .filter(l => l.date && l.date < todayStr)
+        .map(l => ({ ...l }));
+
+      const pnlHistory = await db.select('pnl_history').catch(() => []);
+      const pastDbLogs = (pnlHistory || [])
+        .map(l => {
+          const parts = (l.log_date || '').split('-');
+          const iso = (parts.length === 3 && parts[0].length === 2 && parts[2].length === 4)
+            ? `${parts[2]}-${parts[1]}-${parts[0]}`
+            : l.log_date;
+          return {
+            date: iso,
+            total_wealth: l.net_worth_inr,
+            wealth: l.net_worth_inr,
+            total_assets: l.total_assets_inr,
+            debt: l.total_liabilities_inr,
+            ...(l.breakdown || {}),
+            hdfc: l.hdfc,
+            indusind: l.indusind,
+            idfc: l.idfc,
+            rbl: l.rbl,
+            sbi: l.sbi,
+            federal: l.federal,
+            savings: l.savings,
+            mutual_funds: l.mutual_funds,
+            indian_stocks: l.indian_stocks,
+            us_stocks: l.us_stocks,
+            nps: l.nps,
+            epf: l.epf,
+            loan: l.loan,
+            credits: l.credits
+          };
+        })
+        .filter(l => l.date && l.date < todayStr);
+
+      const mergedByDate = new Map();
+      for (const l of pastDiskLogs) mergedByDate.set(l.date, l);
+      for (const l of pastDbLogs) {
+        if (!mergedByDate.has(l.date)) mergedByDate.set(l.date, l);
+      }
+
+      let sortedPast = [...mergedByDate.values()].sort((a, b) => b.date.localeCompare(a.date));
+      const maxLocalSummaryDate = sortedPast[0]?.date || '0000-00-00';
+      const lastCompletedSummaryDay = getLastTradingDay(getYesterdayIST(), 'NSE');
+      if (maxLocalSummaryDate < lastCompletedSummaryDay) {
+        try {
+          const { data: newerSupaEod } = await supabase
+            .from('pnl_history')
+            .select('*')
+            .gt('log_date', maxLocalSummaryDate)
+            .lt('log_date', todayStr)
+            .order('log_date', { ascending: false })
+            .limit(1);
+          if (Array.isArray(newerSupaEod) && newerSupaEod.length > 0) {
+            const row = newerSupaEod[0];
+            mergedByDate.set(row.log_date, {
+              date: row.log_date,
+              total_wealth: row.net_worth_inr,
+              wealth: row.net_worth_inr,
+              total_assets: row.total_assets_inr,
+              debt: row.total_liabilities_inr,
+              ...(row.breakdown || {}),
+              hdfc: row.hdfc,
+              indusind: row.indusind,
+              idfc: row.idfc,
+              rbl: row.rbl,
+              sbi: row.sbi,
+              federal: row.federal,
+              savings: row.savings,
+              mutual_funds: row.mutual_funds,
+              indian_stocks: row.indian_stocks,
+              us_stocks: row.us_stocks,
+              nps: row.nps,
+              epf: row.epf,
+              loan: row.loan,
+              credits: row.credits
+            });
+            sortedPast = [...mergedByDate.values()].sort((a, b) => b.date.localeCompare(a.date));
           }
+        } catch (_) {}
+      }
+
+      if (sortedPast.length > 0) {
+        yesterdayLog = { ...sortedPast[0] };
+        yesterdayWealth = yesterdayLog.total_wealth !== undefined ? yesterdayLog.total_wealth : yesterdayLog.wealth;
+        yesterdayAssets = yesterdayLog.total_assets !== undefined ? yesterdayLog.total_assets : (yesterdayWealth + (yesterdayLog.debt || 0));
+        if (yesterdayLog.date < getYesterdayIST()) {
+          checkAndTriggerMissedEodRebuild({ waitForCompletion: false }).catch(() => {});
         }
       }
     } catch (e) {
-      console.warn('[EOD Local Logs Read Warning]:', e.message);
+      console.warn('[EOD Baseline Resolution Warning]:', e.message);
     }
 
-    if (yesterdayWealth === null) {
-      try {
-        const pnlHistory = await db.select('pnl_history');
-        if (pnlHistory && pnlHistory.length > 0) {
-          const normalizedLogs = pnlHistory.map(l => {
-            const parts = (l.log_date || '').split('-');
-            const iso = (parts.length === 3 && parts[0].length === 2 && parts[2].length === 4)
-              ? `${parts[2]}-${parts[1]}-${parts[0]}`
-              : l.log_date;
-            return { ...l, isoDate: iso };
-          });
-          const pastLogs = normalizedLogs.filter(l => l.isoDate < todayStr).sort((a, b) => b.isoDate.localeCompare(a.isoDate));
-          if (pastLogs.length > 0) {
-            yesterdayLog = pastLogs[0];
-            yesterdayWealth = pastLogs[0].net_worth_inr;
-            yesterdayAssets = pastLogs[0].total_assets_inr;
-          }
-        }
-      } catch (e) {
-        console.warn('[EOD db.select pnl_history Warning]:', e.message);
-      }
-    }
     if (yesterdayWealth === null) {
       try {
         const { data: previousEod } = await supabase

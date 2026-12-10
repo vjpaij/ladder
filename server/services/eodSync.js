@@ -1,9 +1,15 @@
 import fs from 'fs';
 import path from 'path';
 import { fork } from 'child_process';
+import axios from 'axios';
 import db from '../db.js';
 import { supabase } from '../supabaseClient.js';
-import { getLastTradingDay, getYesterdayIST, getTodayIST } from './marketCalendar.js';
+import { supabaseAdmin } from '../supabaseAdminClient.js';
+import { computePortfolioValuation } from './portfolioCalculator.js';
+import { getHistoricalPricesMap } from './historicalPriceStore.js';
+import { liveQuoteCache, resolveHoldingPrice, fetchFxRate } from './priceEngine.js';
+import { getLastTradingDay, isTradingDay, getYesterdayIST, getTodayIST } from './marketCalendar.js';
+import { invalidateAllPortfolioCaches } from './cacheCoordinator.js';
 
 /**
  * Fast in-process synchronous cascade of portfolio_eod_logs.json when any bank,
@@ -210,6 +216,8 @@ export async function fastCascadeEodLogs(txDate) {
         .then(() => console.log(`[EOD Fast-Sync] Upserted ${rowsToUpsert.length} rows to pnl_history.`))
         .catch(err => console.warn('[EOD Fast-Sync Supabase Warning]:', err.message));
     }
+
+    invalidateAllPortfolioCaches({ includeTransactions: false, includeBuyAnalysis: false, includeStockIntelligence: false });
   } catch (err) {
     console.warn('[EOD Fast-Sync Error]:', err.message);
   }
@@ -244,6 +252,666 @@ export function triggerEodRebuildIfPastDate(txDate) {
   }, 150);
 }
 
+const EOD_LOG_FILE = path.join(process.cwd(), 'data', 'portfolio_eod_logs.json');
+let _deltaReconcilePromise = null;
+let _lastDeltaReconcileTs = 0;
+
+function mapDbPnlRowToLocalLog(l) {
+  return {
+    date: l.log_date,
+    hdfc: Number(l.hdfc ?? l.breakdown?.hdfc ?? 0),
+    indusind: Number(l.indusind ?? l.breakdown?.indusind ?? 0),
+    idfc: Number(l.idfc ?? l.breakdown?.idfc ?? 0),
+    rbl: Number(l.rbl ?? l.breakdown?.rbl ?? 0),
+    sbi: Number(l.sbi ?? l.breakdown?.sbi ?? 0),
+    federal: Number(l.federal ?? l.breakdown?.federal ?? 0),
+    savings: Number(l.savings ?? l.breakdown?.savings ?? 0),
+    mutual_funds: Number(l.mutual_funds ?? l.breakdown?.mutual_funds ?? 0),
+    indian_stocks: Number(l.indian_stocks ?? l.breakdown?.indian_stocks ?? 0),
+    us_stocks: Number(l.us_stocks ?? l.breakdown?.us_stocks ?? 0),
+    nps: Number(l.nps ?? l.breakdown?.nps ?? 0),
+    epf: Number(l.epf ?? l.breakdown?.epf ?? 0),
+    loan: Number(l.loan ?? l.breakdown?.loan ?? 0),
+    credits: Number(l.credits ?? l.breakdown?.credits ?? 0),
+    debt: Number(l.total_liabilities_inr ?? ((Number(l.loan) || 0) + (Number(l.credits) || 0))),
+    total_assets: Number(l.total_assets_inr ?? 0),
+    wealth: Number(l.net_worth_inr ?? 0),
+    total_wealth: Number(l.net_worth_inr ?? 0),
+    daily_pnl: Number(l.daily_pnl_inr ?? 0),
+    pnl_pct: Number(l.pnl_percentage ?? 0),
+    asset_delta: Number(l.asset_delta_inr ?? 0)
+  };
+}
+
+function mapLocalLogToDbPnlRow(l, prev) {
+  const prevAssets = prev ? (Number(prev.total_assets ?? 0) || (Number(prev.wealth ?? 0) + Number(prev.debt ?? 0))) : (l.total_assets ?? 0);
+  return {
+    log_date: l.date,
+    total_assets_inr: l.total_assets,
+    total_liabilities_inr: l.debt,
+    net_worth_inr: l.wealth,
+    daily_pnl_inr: l.daily_pnl,
+    pnl_percentage: l.pnl_pct,
+    asset_delta_inr: l.asset_delta ?? Number(((l.total_assets ?? 0) - prevAssets).toFixed(2)),
+    breakdown: {
+      savings: l.savings,
+      mutual_funds: l.mutual_funds,
+      indian_stocks: l.indian_stocks,
+      us_stocks: l.us_stocks,
+      nps: l.nps,
+      epf: l.epf,
+      loan: l.loan,
+      credits: l.credits
+    },
+    hdfc: l.hdfc,
+    indusind: l.indusind,
+    idfc: l.idfc,
+    rbl: l.rbl,
+    sbi: l.sbi,
+    federal: l.federal,
+    savings: l.savings,
+    mutual_funds: l.mutual_funds,
+    indian_stocks: l.indian_stocks,
+    us_stocks: l.us_stocks,
+    nps: l.nps,
+    epf: l.epf,
+    loan: l.loan,
+    credits: l.credits,
+    updated_at: new Date().toISOString()
+  };
+}
+
+/**
+ * Low-egress incremental reconciliation between RAM/disk snapshot and Supabase.
+ * Works even when OFFLINE_CACHE_MODE="true" is active on cloud containers so stale
+ * git-bundled snapshots catch up missed pnl_history rows, new transactions, and holding updates.
+ */
+export async function reconcileRecentCloudDelta({ force = false, maxAgeMs = 60000 } = {}) {
+  const client = supabaseAdmin || supabase;
+  if (!client) return { synced: false, pnlPulled: 0, txPulled: 0, holdingsUpdated: 0, liabilitiesUpdated: 0 };
+
+  const now = Date.now();
+  if (!force && _lastDeltaReconcileTs > 0 && (now - _lastDeltaReconcileTs < maxAgeMs)) {
+    return { synced: false, skippedThrottle: true, pnlPulled: 0, txPulled: 0, holdingsUpdated: 0, liabilitiesUpdated: 0 };
+  }
+  if (_deltaReconcilePromise) return _deltaReconcilePromise;
+
+  _deltaReconcilePromise = (async () => {
+    let pnlPulled = 0;
+    let txPulled = 0;
+    let holdingsUpdated = 0;
+    let liabilitiesUpdated = 0;
+
+    try {
+      const todayStr = getTodayIST();
+      const yesterdayStr = getYesterdayIST();
+
+      // 1. Pull any newer pnl_history rows strictly past our latest cached/disk EOD log date
+      const cachedPnl = await db.select('pnl_history').catch(() => []);
+      let diskLogs = [];
+      let hasDiskLogsFile = false;
+      try {
+        if (fs.existsSync(EOD_LOG_FILE)) {
+          diskLogs = JSON.parse(fs.readFileSync(EOD_LOG_FILE, 'utf-8'));
+          hasDiskLogsFile = Array.isArray(diskLogs);
+        }
+      } catch (_) {}
+
+      let maxLocalPnlDate = '0000-00-00';
+      for (const r of (cachedPnl || [])) {
+        if (r?.log_date && r.log_date < todayStr && r.log_date > maxLocalPnlDate) maxLocalPnlDate = r.log_date;
+      }
+      for (const l of (hasDiskLogsFile ? diskLogs : [])) {
+        if (l?.date && l.date < todayStr && l.date > maxLocalPnlDate) maxLocalPnlDate = l.date;
+      }
+
+      if (maxLocalPnlDate < yesterdayStr) {
+        const { data: newerPnl, error: pnlErr } = await client
+          .from('pnl_history')
+          .select('*')
+          .gt('log_date', maxLocalPnlDate)
+          .lt('log_date', todayStr)
+          .order('log_date', { ascending: true });
+
+        if (!pnlErr && Array.isArray(newerPnl) && newerPnl.length > 0) {
+          const pnlByDate = new Map((cachedPnl || []).map(r => [r.log_date, r]));
+          for (const row of newerPnl) {
+            pnlByDate.set(row.log_date, row);
+          }
+          const mergedPnl = [...pnlByDate.values()].sort((a, b) => (a.log_date || '').localeCompare(b.log_date || ''));
+          if (Array.isArray(cachedPnl)) {
+            cachedPnl.length = 0;
+            cachedPnl.push(...mergedPnl.slice(-365));
+          }
+          if (hasDiskLogsFile) {
+            const diskByDate = new Map(diskLogs.map(l => [l.date, l]));
+            for (const row of newerPnl) {
+              diskByDate.set(row.log_date, mapDbPnlRowToLocalLog(row));
+            }
+            const sortedDisk = [...diskByDate.values()].sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+            fs.writeFileSync(EOD_LOG_FILE, JSON.stringify(sortedDisk, null, 2), 'utf-8');
+          }
+          pnlPulled = newerPnl.length;
+        }
+      }
+
+      // 2. Pull any newer transactions missing from RAM cache
+      const cacheTxs = await db.select('transactions').catch(() => []);
+      if (Array.isArray(cacheTxs)) {
+        const { count: supaTxCount, error: txCountErr } = await client
+          .from('transactions')
+          .select('*', { count: 'exact', head: true });
+        if (!txCountErr && supaTxCount !== null && supaTxCount > cacheTxs.length) {
+          const maxCreatedAt = cacheTxs.reduce((m, t) => (t?.created_at && t.created_at > m ? t.created_at : m), '');
+          let newRows = [];
+          if (maxCreatedAt) {
+            const { data } = await client
+              .from('transactions')
+              .select('*')
+              .gt('created_at', maxCreatedAt)
+              .order('created_at', { ascending: true });
+            newRows = data || [];
+          }
+          const existingIds = new Set(cacheTxs.map(t => String(t.id)));
+          const filteredNew = newRows.filter(r => !existingIds.has(String(r.id)));
+          if (filteredNew.length === 0 && supaTxCount > cacheTxs.length) {
+            // Paginated ID fallback when transactions were backdated with older created_at
+            let from = 0;
+            const batchSize = 1000;
+            while (true) {
+              const { data: batch, error: bErr } = await client.from('transactions').select('*').range(from, from + batchSize - 1);
+              if (bErr || !batch || batch.length === 0) break;
+              for (const r of batch) {
+                if (!existingIds.has(String(r.id))) {
+                  filteredNew.push(r);
+                  existingIds.add(String(r.id));
+                }
+              }
+              if (batch.length < batchSize) break;
+              from += batchSize;
+            }
+          }
+          if (filteredNew.length > 0) {
+            cacheTxs.push(...filteredNew);
+            txPulled = filteredNew.length;
+            const affectedHoldingIds = [...new Set(filteredNew.map(t => t.holding_id).filter(Boolean))];
+            if (affectedHoldingIds.length > 0) {
+              try {
+                const { recalculateHoldingState } = await import('./recalculator.js');
+                for (const hId of affectedHoldingIds) {
+                  await recalculateHoldingState(hId).catch(() => {});
+                }
+              } catch (_) {}
+            }
+          }
+        }
+      }
+
+      // 3. Pull any holdings & liabilities updated more recently in Supabase than local cache
+      const cacheHoldings = await db.select('holdings').catch(() => []);
+      if (Array.isArray(cacheHoldings) && cacheHoldings.length > 0) {
+        const maxHUpdated = cacheHoldings.reduce((m, h) => (h?.updated_at && h.updated_at > m ? h.updated_at : m), '');
+        let supaHoldingsDelta = [];
+        if (maxHUpdated) {
+          const { data } = await client.from('holdings').select('*').gt('updated_at', maxHUpdated);
+          supaHoldingsDelta = data || [];
+        }
+        const byId = new Map(cacheHoldings.map(h => [String(h.id), h]));
+        for (const row of supaHoldingsDelta) {
+          const existing = byId.get(String(row.id));
+          if (existing) {
+            Object.assign(existing, row);
+          } else {
+            cacheHoldings.push(row);
+          }
+          if (row.symbol && Number(row.current_price) > 0) {
+            const sym = row.symbol;
+            const cur = Number(row.current_price) || 0;
+            const nse = Number(row.nse_price) || 0;
+            const bse = Number(row.bse_price) || 0;
+            const best = row.category_id === 'in_stocks' ? Math.max(cur, nse, bse) : cur;
+            liveQuoteCache.set(sym, {
+              ...(liveQuoteCache.get(sym) || {}),
+              price: best > 0 ? best : cur,
+              nse_price: nse,
+              bse_price: bse,
+              dayChange: row.day_change !== undefined ? Number(row.day_change) : 0,
+              dayChangePct: row.day_change_pct !== undefined ? Number(row.day_change_pct) : 0,
+              quoteDate: row.quote_date || null
+            });
+          }
+          holdingsUpdated++;
+        }
+      }
+
+      const cacheLiabilities = await db.select('liabilities').catch(() => []);
+      if (Array.isArray(cacheLiabilities) && cacheLiabilities.length > 0) {
+        const maxLUpdated = cacheLiabilities.reduce((m, l) => (l?.updated_at && l.updated_at > m ? l.updated_at : m), '');
+        if (maxLUpdated) {
+          const { data: supaLiabDelta } = await client.from('liabilities').select('*').gt('updated_at', maxLUpdated);
+          const lById = new Map(cacheLiabilities.map(l => [String(l.id), l]));
+          for (const row of (supaLiabDelta || [])) {
+            const existing = lById.get(String(row.id));
+            if (existing) Object.assign(existing, row);
+            else cacheLiabilities.push(row);
+            liabilitiesUpdated++;
+          }
+        }
+      }
+
+      if (pnlPulled > 0 || txPulled > 0 || holdingsUpdated > 0 || liabilitiesUpdated > 0) {
+        db.saveCacheSnapshotToDisk();
+        invalidateAllPortfolioCaches({ includeTransactions: false, includeBuyAnalysis: false, includeStockIntelligence: false, includeBenchmark: false });
+        console.log(`[Cloud Delta Sync] Pulled pnl=${pnlPulled}, tx=${txPulled}, holdings=${holdingsUpdated}, liabilities=${liabilitiesUpdated}.`);
+      }
+
+      _lastDeltaReconcileTs = Date.now();
+      return {
+        synced: pnlPulled > 0 || txPulled > 0 || holdingsUpdated > 0 || liabilitiesUpdated > 0,
+        pnlPulled,
+        txPulled,
+        holdingsUpdated,
+        liabilitiesUpdated
+      };
+    } catch (err) {
+      console.warn('[Cloud Delta Sync] Warning:', err.message);
+      return { synced: false, error: err.message, pnlPulled, txPulled, holdingsUpdated, liabilitiesUpdated };
+    }
+  })().finally(() => {
+    _deltaReconcilePromise = null;
+  });
+
+  return _deltaReconcilePromise;
+}
+
+async function fetchYahoo1MoCloses(ticker) {
+  const map = {};
+  try {
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1d&range=1mo`;
+    const res = await axios.get(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 4500 });
+    const result = res.data?.chart?.result?.[0];
+    if (result?.timestamp) {
+      const timestamps = result.timestamp;
+      const quote = result.indicators?.quote?.[0] || {};
+      const adjclose = result.indicators?.adjclose?.[0]?.adjclose || quote.close || [];
+      let lastValid = 0;
+      timestamps.forEach((t, idx) => {
+        const dStr = new Date(t * 1000).toISOString().split('T')[0];
+        let val = quote.close?.[idx] ?? adjclose?.[idx];
+        if (val !== null && val !== undefined && !isNaN(val) && val > 0) {
+          lastValid = Number(Number(val).toFixed(4));
+        }
+        if (lastValid > 0) {
+          map[dStr] = Number(lastValid.toFixed(2));
+        }
+      });
+    }
+  } catch (_) {}
+  return map;
+}
+
+async function fetchMfapiRecentNavs(amfiCode, minDate) {
+  const map = {};
+  try {
+    const res = await axios.get(`https://api.mfapi.in/mf/${encodeURIComponent(amfiCode)}`, { timeout: 4500 });
+    const entries = res.data?.data;
+    if (Array.isArray(entries)) {
+      for (const row of entries.slice(0, 35)) {
+        const parts = String(row.date || '').split('-');
+        if (parts.length !== 3) continue;
+        const iso = `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
+        const nav = parseFloat(row.nav);
+        if (iso >= minDate && Number.isFinite(nav) && nav > 0) {
+          map[iso] = nav;
+        }
+      }
+    }
+  } catch (_) {}
+  return map;
+}
+
+/**
+ * Lightweight in-process recent EOD synthesizer (<= 21 days gap).
+ * Runs safely inside both 512MB Cloud containers and local servers with ~2s latency and ~5MB RAM,
+ * eliminating multi-day Calendar flatlines when CI/CD cron or local workstation was offline.
+ */
+export async function synthesizeRecentMissedEodLogs({ targetEndDate = getYesterdayIST(), maxDays = 21 } = {}) {
+  const todayStr = getTodayIST();
+  const cappedEndDate = targetEndDate >= todayStr ? getYesterdayIST() : targetEndDate;
+  if (!cappedEndDate || cappedEndDate < '2000-01-01') return { synthesized: 0 };
+
+  const [holdings, allTxs, allLiabilities, cachedPnl] = await Promise.all([
+    db.select('holdings'),
+    db.select('transactions'),
+    db.select('liabilities'),
+    db.select('pnl_history').catch(() => [])
+  ]);
+
+  let diskLogs = [];
+  let hasDiskFile = false;
+  try {
+    if (fs.existsSync(EOD_LOG_FILE)) {
+      diskLogs = JSON.parse(fs.readFileSync(EOD_LOG_FILE, 'utf-8'));
+      hasDiskFile = Array.isArray(diskLogs);
+    }
+  } catch (_) {}
+
+  const combinedLogsMap = new Map();
+  for (const r of (cachedPnl || [])) {
+    if (r?.log_date && r.log_date < todayStr) combinedLogsMap.set(r.log_date, mapDbPnlRowToLocalLog(r));
+  }
+  for (const l of (hasDiskFile ? diskLogs : [])) {
+    if (l?.date && l.date < todayStr) combinedLogsMap.set(l.date, l);
+  }
+
+  const sortedExisting = [...combinedLogsMap.values()].sort((a, b) => a.date.localeCompare(b.date));
+  const latestLog = sortedExisting[sortedExisting.length - 1];
+  if (!latestLog || latestLog.date >= cappedEndDate) {
+    return { synthesized: 0, latestLogDate: latestLog?.date || null };
+  }
+
+  const gapDays = Math.round((Date.parse(`${cappedEndDate}T00:00:00Z`) - Date.parse(`${latestLog.date}T00:00:00Z`)) / 86400000);
+  if (gapDays <= 0 || gapDays > maxDays) {
+    return { synthesized: 0, latestLogDate: latestLog.date, gapDays };
+  }
+
+  // Sort transactions chronologically and replay quantities up to latestLog.date
+  const sortedTxs = [...(allTxs || [])].sort((a, b) => {
+    const dDiff = (a.date || '').localeCompare(b.date || '');
+    return dDiff !== 0 ? dDiff : (a.created_at || '').localeCompare(b.created_at || '');
+  });
+
+  const holdingQty = {};
+  (holdings || []).forEach(h => { holdingQty[h.id] = 0; });
+  for (const tx of sortedTxs) {
+    if (!tx.date || tx.date > latestLog.date) continue;
+    const qty = Number(tx.quantity) || 0;
+    const type = (tx.type || 'BUY').toUpperCase();
+    if (['BUY', 'INVESTMENT', 'INVESTMENT (SIP)', 'BONUS', 'SPLIT'].includes(type)) {
+      holdingQty[tx.holding_id] = (holdingQty[tx.holding_id] || 0) + qty;
+    } else if (['SELL', 'WITHDRAWAL'].includes(type)) {
+      holdingQty[tx.holding_id] = Math.max(0, (holdingQty[tx.holding_id] || 0) - qty);
+    }
+  }
+
+  const txsByDate = new Map();
+  for (const t of sortedTxs) {
+    if (!t.date || t.date <= latestLog.date || t.date > cappedEndDate) continue;
+    const arr = txsByDate.get(t.date) || [];
+    arr.push(t);
+    txsByDate.set(t.date, arr);
+  }
+
+  // Identify only holdings active during [latestLog.date, cappedEndDate]
+  const activeOrTransactedIds = new Set();
+  for (const h of (holdings || [])) {
+    if ((holdingQty[h.id] || 0) > 0.005 || Number(h.quantity) > 0.005) activeOrTransactedIds.add(h.id);
+  }
+  for (const list of txsByDate.values()) {
+    for (const t of list) if (t.holding_id) activeOrTransactedIds.add(t.holding_id);
+  }
+
+  const activeHoldings = (holdings || []).filter(h => activeOrTransactedIds.has(h.id));
+  const historyMap = getHistoricalPricesMap() || {};
+  const recentPrices = {};
+  for (const h of activeHoldings) {
+    const clean = String(h.symbol || '').replace(/\.(NS|BO)$/i, '');
+    const cachedSeries = historyMap[h.symbol] || historyMap[clean] || historyMap[`${clean}.NS`] || {};
+    recentPrices[h.symbol] = {};
+    for (const [d, p] of Object.entries(cachedSeries)) {
+      if (d >= latestLog.date && p > 0) recentPrices[h.symbol][d] = p;
+    }
+  }
+
+  // Fetch recent FX + Equity + MF + scoped NPS prices in parallel batches (~1.5-2.5s total)
+  const fxSeries = await fetchYahoo1MoCloses('INR=X');
+  const fallbackFx = (await fetchFxRate().catch(() => 0)) || 85.0;
+
+  const equityHoldings = activeHoldings.filter(h => h.category_id === 'in_stocks' || h.category_id === 'us_stocks');
+  const CONCURRENCY = 12;
+  for (let i = 0; i < equityHoldings.length; i += CONCURRENCY) {
+    const batch = equityHoldings.slice(i, i + CONCURRENCY);
+    await Promise.all(batch.map(async (h) => {
+      if (h.category_id === 'us_stocks') {
+        const map = await fetchYahoo1MoCloses(h.symbol);
+        if (Object.keys(map).length > 0) recentPrices[h.symbol] = { ...(recentPrices[h.symbol] || {}), ...map };
+        return;
+      }
+      const clean = String(h.symbol || '').replace(/\.(NS|BO)$/i, '');
+      const isSwan = clean === 'SWANENERGY';
+      const [nseMap, bseMap] = await Promise.all([
+        isSwan ? Promise.resolve({}) : fetchYahoo1MoCloses(`${clean}.NS`),
+        fetchYahoo1MoCloses(isSwan ? '503310.BO' : `${clean}.BO`)
+      ]);
+      const combinedDates = new Set([...Object.keys(nseMap), ...Object.keys(bseMap)]);
+      for (const dStr of combinedDates) {
+        const pN = nseMap[dStr] || 0;
+        const pB = bseMap[dStr] || 0;
+        let chosen = 0;
+        if (pN > 0 && pB > 0) {
+          chosen = (Math.abs(pN - pB) / Math.min(pN, pB) <= 0.15) ? Math.max(pN, pB) : pN;
+        } else {
+          chosen = pN > 0 ? pN : pB;
+        }
+        if (chosen > 0) recentPrices[h.symbol][dStr] = chosen;
+      }
+    }));
+  }
+
+  const mfHoldings = activeHoldings.filter(h => h.category_id === 'mutual_funds' && h.symbol);
+  for (let i = 0; i < mfHoldings.length; i += CONCURRENCY) {
+    const batch = mfHoldings.slice(i, i + CONCURRENCY);
+    await Promise.all(batch.map(async (h) => {
+      const amfiMatch = String(h.symbol).match(/(\d{5,7})/);
+      if (!amfiMatch) return;
+      const map = await fetchMfapiRecentNavs(amfiMatch[1], latestLog.date);
+      if (Object.keys(map).length > 0) recentPrices[h.symbol] = { ...(recentPrices[h.symbol] || {}), ...map };
+    }));
+  }
+
+  const npsHoldings = activeHoldings.filter(h => h.category_id === 'nps' && h.symbol);
+  if (npsHoldings.length > 0) {
+    try {
+      const heldNpsCodes = npsHoldings.map(h => h.symbol);
+      const client = supabaseAdmin || supabase;
+      const { data: npsRows } = await client
+        .from('nps_daily_navs')
+        .select('scheme_code, nav_date, nav')
+        .in('scheme_code', heldNpsCodes)
+        .gte('nav_date', latestLog.date);
+      for (const row of (npsRows || [])) {
+        recentPrices[row.scheme_code] = recentPrices[row.scheme_code] || {};
+        if (Number(row.nav) > 0) recentPrices[row.scheme_code][row.nav_date] = Number(row.nav);
+      }
+    } catch (_) {}
+  }
+
+  const hMap = Object.fromEntries((holdings || []).map(h => [h.id, h]));
+  const lMap = Object.fromEntries((allLiabilities || []).map(l => [l.id, l]));
+
+  let curHdfc = Number(latestLog.hdfc || 0);
+  let curIndusind = Number(latestLog.indusind || 0);
+  let curIdfc = Number(latestLog.idfc || 0);
+  let curRbl = Number(latestLog.rbl || 0);
+  let curSbi = Number(latestLog.sbi || 0);
+  let curFederal = Number(latestLog.federal || 0);
+  let curEpf = Number(latestLog.epf || 0);
+  let curLoan = Number(latestLog.loan || 0);
+  let curCredits = Number(latestLog.credits || 0);
+
+  let prevLog = { ...latestLog };
+  const createdLogs = [];
+  let curDate = new Date(`${latestLog.date}T00:00:00Z`);
+  const endD = new Date(`${cappedEndDate}T00:00:00Z`);
+
+  while (true) {
+    curDate.setUTCDate(curDate.getUTCDate() + 1);
+    if (curDate > endD) break;
+    const dateStr = curDate.toISOString().slice(0, 10);
+
+    const isNseOpen = isTradingDay(dateStr, 'NSE');
+    const isNyseOpen = isTradingDay(dateStr, 'NYSE');
+    const isMarketClosed = !isNseOpen && !isNyseOpen;
+
+    const fxDates = Object.keys(fxSeries).filter(k => k <= dateStr && fxSeries[k] > 0).sort();
+    const fx = fxSeries[dateStr] || (fxDates.length > 0 ? fxSeries[fxDates[fxDates.length - 1]] : fallbackFx);
+
+    const dayTxs = txsByDate.get(dateStr) || [];
+    for (const t of dayTxs) {
+      const amt = Number(t.total_amount) || Number(t.price) || 0;
+      const type = (t.type || '').toUpperCase();
+      const isPositive = ['OPENING_BALANCE', 'DEPOSIT', 'CREDIT', 'CONTRIBUTION', 'INTEREST', 'BUY'].includes(type);
+      const isNegative = ['WITHDRAWAL', 'DEBIT', 'SELL'].includes(type);
+      const isDebtIncr = ['OPENING_BALANCE', 'BORROW', 'DISBURSEMENT', 'CHARGE', 'EXPENSE', 'TAKE'].includes(type);
+      const isDebtDecr = ['EMI_PAYMENT', 'PREPAYMENT', 'PAYMENT', 'REPAYMENT', 'PAY'].includes(type);
+
+      const h = hMap[t.holding_id];
+      if (h) {
+        if (h.category_id === 'epf') {
+          if (isPositive) curEpf += amt; else if (isNegative) curEpf -= amt;
+        } else if (h.category_id === 'bank') {
+          const sym = (h.symbol || h.name || '').toUpperCase();
+          if (sym.includes('HDFC')) { if (isPositive) curHdfc += amt; else if (isNegative) curHdfc -= amt; }
+          else if (sym.includes('INDUSIND')) { if (isPositive) curIndusind += amt; else if (isNegative) curIndusind -= amt; }
+          else if (sym.includes('IDFC')) { if (isPositive) curIdfc += amt; else if (isNegative) curIdfc -= amt; }
+          else if (sym.includes('RBL')) { if (isPositive) curRbl += amt; else if (isNegative) curRbl -= amt; }
+          else if (sym.includes('SBI')) { if (isPositive) curSbi += amt; else if (isNegative) curSbi -= amt; }
+          else if (sym.includes('FEDERAL')) { if (isPositive) curFederal += amt; else if (isNegative) curFederal -= amt; }
+        } else if (['in_stocks', 'us_stocks', 'mutual_funds', 'nps'].includes(h.category_id)) {
+          const qty = Number(t.quantity) || 0;
+          if (['BUY', 'INVESTMENT', 'INVESTMENT (SIP)', 'BONUS', 'SPLIT'].includes(type)) {
+            holdingQty[t.holding_id] = (holdingQty[t.holding_id] || 0) + qty;
+          } else if (['SELL', 'WITHDRAWAL'].includes(type)) {
+            holdingQty[t.holding_id] = Math.max(0, (holdingQty[t.holding_id] || 0) - qty);
+          }
+        }
+      }
+
+      if (t.liability_id) {
+        const l = lMap[t.liability_id];
+        const isLoan = l?.category_id === 'loans' || (l?.name || '').toLowerCase().includes('loan');
+        if (isLoan) {
+          if (isDebtIncr) curLoan += amt; else if (isDebtDecr) curLoan -= amt;
+        } else {
+          if (isDebtIncr) curCredits += amt; else if (isDebtDecr) curCredits -= amt;
+        }
+      }
+    }
+
+    const curSavings = Number((curHdfc + curIndusind + curIdfc + curRbl + curSbi + curFederal).toFixed(2));
+    const curDebt = Number((curLoan + curCredits).toFixed(2));
+
+    let inVal = prevLog.indian_stocks || 0;
+    let usVal = prevLog.us_stocks || 0;
+    let mfVal = prevLog.mutual_funds || 0;
+    let npsVal = prevLog.nps || 0;
+
+    if (!isMarketClosed || dayTxs.length > 0) {
+      const priceMap = {};
+      for (const h of activeHoldings) {
+        const pObj = recentPrices[h.symbol] || {};
+        let p = pObj[dateStr];
+        if (!p || isNaN(p) || p <= 0) {
+          const prevDates = Object.keys(pObj).filter(k => k < dateStr && pObj[k] > 0).sort();
+          p = prevDates.length > 0 ? pObj[prevDates[prevDates.length - 1]] : resolveHoldingPrice(h);
+        }
+        priceMap[h.symbol] = p;
+      }
+      const historicalHoldings = activeHoldings.map(h => {
+        let q = Math.max(0, holdingQty[h.id] || 0);
+        if (q < 0.005) q = 0;
+        return { ...h, quantity: q };
+      });
+      const valuation = computePortfolioValuation(historicalHoldings, [], priceMap, fx);
+      if (isNseOpen || dayTxs.some(t => ['in_stocks', 'mutual_funds', 'nps'].includes(hMap[t.holding_id]?.category_id))) {
+        inVal = valuation.indian_stocks;
+        mfVal = valuation.mutual_funds;
+        npsVal = valuation.nps;
+      }
+      if (isNyseOpen || dayTxs.some(t => hMap[t.holding_id]?.category_id === 'us_stocks')) {
+        usVal = valuation.us_stocks;
+      }
+    }
+
+    const totalAssets = Number((curSavings + curEpf + mfVal + inVal + usVal + npsVal).toFixed(2));
+    const wealth = Number((totalAssets - curDebt).toFixed(2));
+    const prevWealth = Number((prevLog.total_wealth ?? prevLog.wealth ?? wealth).toFixed(2));
+    const prevAssets = Number((prevLog.total_assets ?? totalAssets).toFixed(2));
+    const rawDelta = Number((wealth - prevWealth).toFixed(2));
+    const dailyPnl = (isMarketClosed && dayTxs.length === 0) ? 0 : rawDelta;
+    const pnlPct = (dailyPnl !== 0 && prevWealth > 0) ? Number(((dailyPnl / prevWealth) * 100).toFixed(2)) : 0;
+
+    const newLog = {
+      date: dateStr,
+      hdfc: Number(curHdfc.toFixed(2)),
+      indusind: Number(curIndusind.toFixed(2)),
+      idfc: Number(curIdfc.toFixed(2)),
+      rbl: Number(curRbl.toFixed(2)),
+      sbi: Number(curSbi.toFixed(2)),
+      federal: Number(curFederal.toFixed(2)),
+      savings: curSavings,
+      mutual_funds: mfVal,
+      indian_stocks: inVal,
+      us_stocks: usVal,
+      nps: npsVal,
+      epf: Number(curEpf.toFixed(2)),
+      loan: Number(curLoan.toFixed(2)),
+      credits: Number(curCredits.toFixed(2)),
+      debt: curDebt,
+      total_assets: totalAssets,
+      wealth: wealth,
+      total_wealth: wealth,
+      daily_pnl: dailyPnl,
+      pnl_pct: pnlPct,
+      asset_delta: (dailyPnl === 0 && isMarketClosed && dayTxs.length === 0) ? 0 : Number((totalAssets - prevAssets).toFixed(2))
+    };
+
+    createdLogs.push({ log: newLog, prev: prevLog });
+    prevLog = newLog;
+  }
+
+  if (createdLogs.length === 0) return { synthesized: 0, latestLogDate: latestLog.date };
+
+  // Persist into RAM dbCache, local portfolio_eod_logs.json (if present), and Supabase pnl_history
+  const dbRowsToUpsert = createdLogs.map(({ log, prev }) => mapLocalLogToDbPnlRow(log, prev));
+  if (Array.isArray(cachedPnl)) {
+    const byDate = new Map(cachedPnl.map(r => [r.log_date, r]));
+    for (const row of dbRowsToUpsert) byDate.set(row.log_date, row);
+    const merged = [...byDate.values()].sort((a, b) => a.log_date.localeCompare(b.log_date));
+    cachedPnl.length = 0;
+    cachedPnl.push(...merged.slice(-365));
+  }
+
+  if (hasDiskFile) {
+    try {
+      const byDate = new Map(diskLogs.map(l => [l.date, l]));
+      for (const { log } of createdLogs) byDate.set(log.date, log);
+      const sortedDisk = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+      fs.writeFileSync(EOD_LOG_FILE, JSON.stringify(sortedDisk, null, 2), 'utf-8');
+    } catch (_) {}
+  }
+
+  db.saveCacheSnapshotToDisk();
+  try {
+    const client = supabaseAdmin || supabase;
+    if (client) {
+      const { error } = await client.from('pnl_history').upsert(dbRowsToUpsert, { onConflict: 'log_date' });
+      if (error) console.warn('[EOD Synthesize] Supabase pnl_history upsert warning:', error.message);
+    }
+  } catch (err) {
+    console.warn('[EOD Synthesize] Supabase upsert warning:', err.message);
+  }
+
+  invalidateAllPortfolioCaches({ includeTransactions: false, includeBuyAnalysis: false, includeStockIntelligence: false });
+  console.log(`[EOD Synthesize] Backfilled ${createdLogs.length} missing day(s) in-process (${createdLogs[0].log.date}..${createdLogs[createdLogs.length - 1].log.date}).`);
+
+  return {
+    synthesized: createdLogs.length,
+    fromDate: createdLogs[0].log.date,
+    toDate: createdLogs[createdLogs.length - 1].log.date
+  };
+}
+
 /**
  * Check if the latest recorded EOD log is behind the last completed trading day and trigger a catch-up rebuild if needed.
  * Returns an object with status information.
@@ -253,41 +921,45 @@ export async function checkAndTriggerMissedEodRebuild(options = {}) {
   const yesterdayIST = getYesterdayIST();
   const lastCompletedTradingDay = getLastTradingDay(yesterdayIST, 'NSE');
 
-  // Determine latest recorded EOD date from portfolio_eod_logs.json
-  const eodPath = path.join(process.cwd(), 'data', 'portfolio_eod_logs.json');
-  let latestLogDate = null;
+  // Step 1: Pull any newer pnl_history / holdings / transaction deltas from Supabase first
+  await reconcileRecentCloudDelta({ force: !!options.force }).catch(() => {});
 
-  if (fs.existsSync(eodPath)) {
-    try {
-      const logs = JSON.parse(fs.readFileSync(eodPath, 'utf-8'));
-      if (Array.isArray(logs) && logs.length > 0) {
-        latestLogDate = logs.reduce((latest, log) => {
-          const date = String(log?.date || '');
-          return date && (!latest || date > latest) ? date : latest;
-        }, null);
+  const resolveLatestLogDate = async () => {
+    let latest = null;
+    if (fs.existsSync(EOD_LOG_FILE)) {
+      try {
+        const logs = JSON.parse(fs.readFileSync(EOD_LOG_FILE, 'utf-8'));
+        if (Array.isArray(logs) && logs.length > 0) {
+          latest = logs.reduce((acc, log) => {
+            const d = String(log?.date || '');
+            return d && d < getTodayIST() && (!acc || d > acc) ? d : acc;
+          }, null);
+        }
+      } catch (err) {
+        console.warn('[EOD Check] Failed to parse portfolio_eod_logs.json:', err.message);
       }
-    } catch (err) {
-      console.warn('[EOD Check] Failed to parse portfolio_eod_logs.json:', err.message);
     }
-  }
-
-  // Fallback to pnl_history table if file missing or empty
-  if (!latestLogDate) {
     try {
       const rows = await db.select('pnl_history');
       if (Array.isArray(rows) && rows.length > 0) {
-        const dates = rows.map(r => r.log_date).filter(Boolean);
-        if (dates.length > 0) {
-          dates.sort((a, b) => (a > b ? 1 : -1));
-          latestLogDate = dates[dates.length - 1];
+        for (const r of rows) {
+          const d = String(r?.log_date || '');
+          if (d && d < getTodayIST() && (!latest || d > latest)) {
+            latest = d;
+          }
         }
       }
     } catch (err) {
       console.warn('[EOD Check] Failed to fetch pnl_history:', err.message);
     }
-  }
+    return latest;
+  };
 
-  const needed = !!(latestLogDate && latestLogDate < lastCompletedTradingDay);
+  let latestLogDate = await resolveLatestLogDate();
+
+  // Check against yesterdayIST as well (so completed weekends/holidays don't stay bridge-only either)
+  const targetCheckDate = yesterdayIST > lastCompletedTradingDay ? lastCompletedTradingDay : yesterdayIST;
+  const needed = !!(latestLogDate && latestLogDate < targetCheckDate);
   const result = {
     needed,
     latestLogDate,
@@ -300,14 +972,31 @@ export async function checkAndTriggerMissedEodRebuild(options = {}) {
     return result;
   }
 
+  const gapDays = Math.round((Date.parse(`${yesterdayIST}T00:00:00Z`) - Date.parse(`${latestLogDate}T00:00:00Z`)) / 86400000);
+
+  // Fast in-process catch-up for up to 21 missed days (runs safely on BOTH Cloud Render & Local without heavy forks)
+  if (gapDays > 0 && gapDays <= 21) {
+    try {
+      const synth = await synthesizeRecentMissedEodLogs({ targetEndDate: yesterdayIST, maxDays: 21 });
+      if (synth?.synthesized > 0) {
+        result.rebuilt = true;
+        result.synthesized = synth.synthesized;
+        result.latestLogDate = synth.toDate;
+        return result;
+      }
+    } catch (synthErr) {
+      console.warn('[EOD Check] In-process synthesis warning:', synthErr.message);
+    }
+  }
+
   // Prevent spawning heavy child processes on memory-constrained cloud containers (e.g. Render 512MB RAM)
   if (process.env.RENDER || process.env.NODE_ENV === 'production') {
-    console.log(`[EOD Check] Missed EOD detected (${latestLogDate} < ${lastCompletedTradingDay}). Skipping child fork in cloud production container to prevent OOM.`);
+    console.log(`[EOD Check] Cloud container detected (${latestLogDate} < ${lastCompletedTradingDay}). Child fork bypassed after in-process check.`);
     result.skippedCloud = true;
     return result;
   }
 
-  // Trigger rebuild via the background script (local developer environments only)
+  // Trigger rebuild via the background script for >21-day backfills (local developer environments only)
   try {
     const scriptPath = path.join(process.cwd(), 'scripts', 'rebuild_portfolio_eod.mjs');
     if (waitForCompletion) {
@@ -315,6 +1004,7 @@ export async function checkAndTriggerMissedEodRebuild(options = {}) {
       await new Promise((resolve, reject) => {
         child.on('exit', (code) => {
           if (code === 0) {
+            invalidateAllPortfolioCaches({ includeTransactions: false, includeBuyAnalysis: false, includeStockIntelligence: false });
             result.rebuilt = true;
             resolve();
           } else {
@@ -325,6 +1015,11 @@ export async function checkAndTriggerMissedEodRebuild(options = {}) {
       });
     } else {
       const child = fork(scriptPath, ['--incremental'], { detached: true, stdio: 'ignore' });
+      child.on('exit', (code) => {
+        if (code === 0) {
+          invalidateAllPortfolioCaches({ includeTransactions: false, includeBuyAnalysis: false, includeStockIntelligence: false });
+        }
+      });
       child.unref();
       result.triggeredAsync = true;
     }

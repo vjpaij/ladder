@@ -41,6 +41,23 @@ export async function loadHistoricalPricesAsync(forceReload = false) {
 
   loadPromise = (async () => {
     try {
+      // Remove orphaned atomic temp files left behind by interrupted writes (> 5 minutes old)
+      try {
+        const dataDir = path.dirname(HISTORICAL_PRICES_FILE);
+        if (fs.existsSync(dataDir)) {
+          const cutoff = Date.now() - 5 * 60 * 1000;
+          for (const entry of fs.readdirSync(dataDir)) {
+            if (entry.startsWith('historical_prices.json.') && entry.endsWith('.tmp')) {
+              const fullTmp = path.join(dataDir, entry);
+              const st = fs.statSync(fullTmp);
+              if (st.size === 0 || st.mtimeMs < cutoff) {
+                fs.unlinkSync(fullTmp);
+              }
+            }
+          }
+        }
+      } catch (_) {}
+
       if (fs.existsSync(HISTORICAL_PRICES_FILE)) {
         const stats = await fs.promises.stat(HISTORICAL_PRICES_FILE);
         const raw = await fs.promises.readFile(HISTORICAL_PRICES_FILE, 'utf-8');
@@ -183,7 +200,7 @@ async function _flushHistoricalPricesToFile() {
       }
     }
     historicalPricesCache = tieredMerged;
-    await fs.promises.writeFile(tempPath, JSON.stringify(historicalPricesCache, null, 2), 'utf-8');
+    await fs.promises.writeFile(tempPath, JSON.stringify(historicalPricesCache), 'utf-8');
     try {
       await fs.promises.rename(tempPath, HISTORICAL_PRICES_FILE);
     } catch (renameErr) {

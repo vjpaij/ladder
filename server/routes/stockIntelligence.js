@@ -17,7 +17,7 @@ import {
   saveBulkActiveStopLosses,
   saveIntelligenceConfig
 } from '../services/stockIntelligence/repository.js';
-import { fetchCompanyFundamentals, preloadAllHeldFundamentals } from '../services/stockIntelligence/screenerFundamentalsProvider.js';
+import { fetchCompanyFundamentals, preloadAllHeldFundamentals, loadScreenerBundleMap } from '../services/stockIntelligence/screenerFundamentalsProvider.js';
 import { loadAllCachedUsFundamentals } from '../services/stockIntelligence/usFundamentalsProvider.js';
 import { logSyncEvent } from '../services/syncLogService.js';
 import { liveQuoteCache, resolveHoldingPrice, refreshActiveHoldingsPrices } from '../services/priceEngine.js';
@@ -31,6 +31,7 @@ const backtestCache = new Map();
 let cachedOverview = null;
 let cachedOverviewKey = '';
 let cachedOverviewTimestamp = 0;
+let _overviewInFlightPromise = null;
 const OVERVIEW_TTL_MS = 15 * 60 * 1000; // 15 minutes fast in-memory cache
 const OVERVIEW_SNAPSHOT_FILE = path.join(process.cwd(), 'data', 'stock_intelligence_overview.json');
 
@@ -43,7 +44,9 @@ const _actionPlanInFlightPromises = new Map();
 
 function saveOverviewSnapshotToDisk(overview) {
   try {
-    fs.writeFileSync(OVERVIEW_SNAPSHOT_FILE, JSON.stringify(overview), 'utf-8');
+    const serialized = JSON.stringify(overview);
+    fs.writeFileSync(OVERVIEW_SNAPSHOT_FILE, serialized, 'utf-8');
+    fs.writeFileSync(`${OVERVIEW_SNAPSHOT_FILE}.gz`, zlib.gzipSync(serialized));
   } catch (err) {
     console.warn('[Stock Intelligence] Snapshot save warning:', err.message);
   }
@@ -51,6 +54,14 @@ function saveOverviewSnapshotToDisk(overview) {
 
 function loadOverviewSnapshotFromDisk() {
   try {
+    if (!fs.existsSync(OVERVIEW_SNAPSHOT_FILE)) {
+      const gzPath = `${OVERVIEW_SNAPSHOT_FILE}.gz`;
+      if (fs.existsSync(gzPath)) {
+        const unzipped = zlib.gunzipSync(fs.readFileSync(gzPath));
+        fs.writeFileSync(OVERVIEW_SNAPSHOT_FILE, unzipped);
+        console.log('[Stock Intelligence] Restored overview snapshot from seed gz archive.');
+      }
+    }
     if (fs.existsSync(OVERVIEW_SNAPSHOT_FILE)) {
       const raw = fs.readFileSync(OVERVIEW_SNAPSHOT_FILE, 'utf-8');
       return JSON.parse(raw);
@@ -159,19 +170,13 @@ function getBacktest(priceMap, symbols) {
  * Loads all cached fundamentals from data/screener_cache/ into an in-memory map
  */
 function loadAllCachedFundamentals(symbols = []) {
-  const cacheDir = path.join(process.cwd(), 'data', 'screener_cache');
+  const bundle = loadScreenerBundleMap();
+  if (!symbols || symbols.length === 0) return { ...bundle };
   const result = {};
-  if (!fs.existsSync(cacheDir)) return result;
-
   for (const sym of symbols) {
     const clean = String(sym).replace(/\.(NS|BO)$/i, '').toUpperCase();
-    const filePath = path.join(cacheDir, `${clean}.json`);
-    if (fs.existsSync(filePath)) {
-      try {
-        result[clean] = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-      } catch {
-        // ignore parse error
-      }
+    if (bundle[clean]) {
+      result[clean] = bundle[clean];
     }
   }
   return result;
@@ -644,6 +649,34 @@ export async function computeStockOverview(userId, { forceRefresh = false, inclu
   if (!forceRefresh && cachedOverview && cachedOverviewKey === userId && (now - cachedOverviewTimestamp < OVERVIEW_TTL_MS)) {
     return await reconcileOverviewWithLiveHoldings(cachedOverview);
   }
+
+  if (!forceRefresh && cachedOverview && cachedOverviewKey === userId) {
+    if (!_overviewInFlightPromise) {
+      _overviewInFlightPromise = _executeComputeStockOverview(userId, { includeBacktest })
+        .catch(err => console.warn('[Stock Intelligence] Background overview refresh warning:', err.message))
+        .finally(() => { _overviewInFlightPromise = null; });
+    }
+    return await reconcileOverviewWithLiveHoldings(cachedOverview);
+  }
+
+  if (_overviewInFlightPromise) {
+    return _overviewInFlightPromise;
+  }
+
+  _overviewInFlightPromise = _executeComputeStockOverview(userId, { includeBacktest })
+    .catch(async err => {
+      if (cachedOverview) {
+        console.warn('[Stock Intelligence] Recompute error, falling back to live-reconciled cache:', err.message);
+        return await reconcileOverviewWithLiveHoldings(cachedOverview);
+      }
+      throw err;
+    })
+    .finally(() => { _overviewInFlightPromise = null; });
+
+  return _overviewInFlightPromise;
+}
+
+async function _executeComputeStockOverview(userId, { includeBacktest = false } = {}) {
 
   const [holdings, transactions, dividends, metadata, history] = await Promise.all([
     db.select('holdings'),

@@ -274,6 +274,32 @@ export function formatCleanQuoteDate(dateStr, timeZone) {
   return dateStr;
 }
 
+/**
+ * Normalizes any quoteDate string ('04 Dec 2026', '04-12-2026', '2026-12-04')
+ * to ISO 'YYYY-MM-DD' for exact chronological date comparison.
+ */
+export function parseQuoteDateToISO(dateStr) {
+  if (!dateStr) return null;
+  const s = String(dateStr).trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  if (/^\d{2}-\d{2}-\d{4}$/.test(s)) {
+    const [d, m, y] = s.split('-');
+    return `${y}-${m}-${d}`;
+  }
+  const ddMmmYyyy = s.match(/^(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})$/);
+  if (ddMmmYyyy) {
+    const mIdx = MONTH_NAMES.findIndex(m => m.toLowerCase() === ddMmmYyyy[2].toLowerCase());
+    if (mIdx >= 0) {
+      return `${ddMmmYyyy[3]}-${String(mIdx + 1).padStart(2, '0')}-${ddMmmYyyy[1].padStart(2, '0')}`;
+    }
+  }
+  const parsed = new Date(s);
+  if (!isNaN(parsed.getTime())) {
+    return parsed.toISOString().slice(0, 10);
+  }
+  return null;
+}
+
 // -------------------------------------------------------------
 // Yahoo Finance Circuit Breaker & Resilient Fetching
 // -------------------------------------------------------------
@@ -1065,7 +1091,7 @@ export async function fetchNpsNav(schemeCode) {
 
 export async function fetchNpsNavFallback(schemeCode) {
   try {
-    const res = await axios.get(`https://npsnav.in/api/historical/${schemeCode}`, { timeout: 8000 });
+    const res = await axios.get(`https://npsnav.in/api/historical/${schemeCode}`, { timeout: 3000 });
     if (res.data && Array.isArray(res.data.data) && res.data.data.length > 0) {
       const latest = res.data.data[0];
       const nav = parseFloat(latest.nav);
@@ -1209,7 +1235,6 @@ export async function refreshHoldingsPrices({ activeOnly = true, persistToDb = f
 
   const todayStr = getTodayIST();
   const lastTradingDayNse = getLastTradingDay(todayStr, 'NSE');
-  const cleanLastTradingDayNse = formatCleanQuoteDate(lastTradingDayNse);
 
   // Check if any active Indian equity, MF, or NPS has a stale or missing quote in liveQuoteCache
   // During active trading sessions, Indian equities fluctuate continuously and must NEVER be skipped as "not stale"
@@ -1222,17 +1247,20 @@ export async function refreshHoldingsPrices({ activeOnly = true, persistToDb = f
     for (const h of holdings) {
       if (h.category_id === 'in_stocks' && !hasStaleIndian) {
         const q = liveQuoteCache.get(h.symbol);
-        if (!q || !q.quoteDate || q.quoteDate < cleanLastTradingDayNse) {
+        const qIso = parseQuoteDateToISO(q?.quoteDate);
+        if (!q || !qIso || qIso < lastTradingDayNse) {
           hasStaleIndian = true;
         }
       } else if (h.category_id === 'mutual_funds' && !hasStaleMf) {
         const q = liveQuoteCache.get(h.symbol);
-        if (!q || !q.quoteDate || q.quoteDate < cleanLastTradingDayNse) {
+        const qIso = parseQuoteDateToISO(q?.quoteDate);
+        if (!q || !qIso || qIso < lastTradingDayNse) {
           hasStaleMf = true;
         }
       } else if (h.category_id === 'nps' && !hasStaleNps) {
         const q = liveQuoteCache.get(h.symbol);
-        if (!q || !q.quoteDate || q.quoteDate < cleanLastTradingDayNse) {
+        const qIso = parseQuoteDateToISO(q?.quoteDate);
+        if (!q || !qIso || qIso < lastTradingDayNse) {
           hasStaleNps = true;
         }
       }

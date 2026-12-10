@@ -108,25 +108,39 @@ router.get('/daily-pnl', authenticateToken, async (req, res) => {
     const latestLocalDate = eodLogs.reduce((latest, log) => (
       log.date > latest ? log.date : latest
     ), '0000-00-00');
+    const lastCompletedTradingDay = getLastTradingDay(getYesterdayIST(), 'NSE');
     let dbLogs = [];
+    let cachedPnlHistory = null;
     try {
-      const pnlHistory = await db.select('pnl_history');
-      if (pnlHistory && pnlHistory.length > 0) {
-        dbLogs = pnlHistory.filter(l => l.log_date >= latestLocalDate).sort((a, b) => a.log_date.localeCompare(b.log_date));
+      cachedPnlHistory = await db.select('pnl_history');
+      if (cachedPnlHistory && cachedPnlHistory.length > 0) {
+        dbLogs = cachedPnlHistory.filter(l => l.log_date > latestLocalDate).sort((a, b) => a.log_date.localeCompare(b.log_date));
       }
     } catch (e) {
       console.warn('[EOD db.select pnl_history Warning]:', e.message);
     }
-    if (!dbLogs || dbLogs.length === 0) {
+
+    const maxKnownDate = dbLogs.reduce((m, l) => (l.log_date > m ? l.log_date : m), latestLocalDate);
+    if (!dbLogs || dbLogs.length === 0 || maxKnownDate < lastCompletedTradingDay) {
       const { data, error: dbLogsError } = await supabase
         .from('pnl_history')
         .select('*')
-        .gte('log_date', latestLocalDate)
+        .gt('log_date', maxKnownDate)
         .order('log_date', { ascending: true });
       if (dbLogsError) {
         console.warn('[EOD Supabase Fetch Warning]:', dbLogsError.message);
+      } else if (Array.isArray(data) && data.length > 0) {
+        const byDate = new Map(dbLogs.map(r => [r.log_date, r]));
+        for (const r of data) byDate.set(r.log_date, r);
+        dbLogs = [...byDate.values()].sort((a, b) => a.log_date.localeCompare(b.log_date));
+        if (Array.isArray(cachedPnlHistory)) {
+          const cacheByDate = new Map(cachedPnlHistory.map(r => [r.log_date, r]));
+          for (const r of data) cacheByDate.set(r.log_date, r);
+          const merged = [...cacheByDate.values()].sort((a, b) => a.log_date.localeCompare(b.log_date));
+          cachedPnlHistory.length = 0;
+          cachedPnlHistory.push(...merged.slice(-365));
+        }
       }
-      dbLogs = data || [];
     }
     const dbLogsByDate = new Map((dbLogs || []).map(l => [l.log_date, {
       date: l.log_date,
@@ -423,6 +437,9 @@ router.get('/daily-pnl', authenticateToken, async (req, res) => {
       eodLogs.push(todayEntry);
     }
 
+    // Clone objects before annotating daily_pnl so cached EOD objects are never mutated in place
+    eodLogs = eodLogs.map(l => ({ ...l }));
+
     // Keep the sorted base ordering; gap bridges are appended chronologically.
     // Sort only if a newly merged DB row was out of order.
     if (eodLogs.some((log, i) => i > 0 && eodLogs[i - 1].date > log.date)) {
@@ -485,10 +502,11 @@ router.get('/daily-pnl', authenticateToken, async (req, res) => {
 
     // ── 10. Format output ──────────────────────────────────────────────────────
     const resultLogs = [];
+    let prevEffectiveItem = null;
     for (let i = 0; i < filtered.length; i++) {
       const item = filtered[i];
       const fullIdx = eodIndexMap.get(item.date);
-      const prevItem = (fullIdx !== undefined && fullIdx > 0) ? eodLogs[fullIdx - 1] : (i > 0 ? filtered[i - 1] : item);
+      const prevItem = prevEffectiveItem || ((fullIdx !== undefined && fullIdx > 0) ? eodLogs[fullIdx - 1] : (i > 0 ? filtered[i - 1] : item));
 
       const wCurr = item.total_wealth !== undefined ? item.total_wealth : item.wealth;
       const wPrev = prevItem.total_wealth !== undefined ? prevItem.total_wealth : prevItem.wealth;
@@ -497,80 +515,115 @@ router.get('/daily-pnl', authenticateToken, async (req, res) => {
       const hasTx = txDatesWithActivity.has(item.date);
 
       let dailyPnl, pct, wealth, debt, assets, assetDelta, liabilityDelta;
+      let resolvedRow = item;
 
       if (item.date === todayStr) {
-        wealth = item.wealth !== undefined ? item.wealth : (item.total_wealth ?? wCurr);
-        debt = item.debt !== undefined ? item.debt : ((item.loan || 0) + (item.credits || 0));
-        assets = item.total_assets !== undefined ? item.total_assets : (wealth + debt);
-        dailyPnl = item.daily_pnl !== undefined ? item.daily_pnl : Number((wealth - prevWealth).toFixed(2));
-        pct = item.pnl_pct !== undefined ? item.pnl_pct : (prevWealth !== 0 ? Number(((dailyPnl / prevWealth) * 100).toFixed(2)) : 0);
-        const prevDebt = prevItem.debt !== undefined ? prevItem.debt : ((prevItem.loan || 0) + (prevItem.credits || 0));
-        const prevAssets = prevItem.total_assets !== undefined ? prevItem.total_assets : (prevWealth + prevDebt);
-        assetDelta = item.asset_delta !== undefined ? item.asset_delta : Number((assets - prevAssets).toFixed(2));
-        liabilityDelta = item.liability_delta_inr !== undefined ? item.liability_delta_inr : Number((debt - prevDebt).toFixed(2));
+        const isTodayZeroPnl = !anyMarketTrading && !hasAnyTxToday && prevWealth > 0;
+        if (isTodayZeroPnl) {
+          resolvedRow = { ...prevItem, date: item.date };
+          wealth = prevWealth;
+          debt = prevItem.debt !== undefined ? prevItem.debt : ((prevItem.loan || 0) + (prevItem.credits || 0));
+          assets = prevItem.total_assets !== undefined ? prevItem.total_assets : (prevWealth + debt);
+          dailyPnl = 0;
+          pct = 0;
+          assetDelta = 0;
+          liabilityDelta = 0;
+        } else {
+          wealth = item.wealth !== undefined ? item.wealth : (item.total_wealth ?? wCurr);
+          debt = item.debt !== undefined ? item.debt : ((item.loan || 0) + (item.credits || 0));
+          assets = item.total_assets !== undefined ? item.total_assets : (wealth + debt);
+          dailyPnl = item.daily_pnl !== undefined ? item.daily_pnl : Number((wealth - prevWealth).toFixed(2));
+          pct = item.pnl_pct !== undefined ? item.pnl_pct : (prevWealth !== 0 ? Number(((dailyPnl / prevWealth) * 100).toFixed(2)) : 0);
+          const prevDebt = prevItem.debt !== undefined ? prevItem.debt : ((prevItem.loan || 0) + (prevItem.credits || 0));
+          const prevAssets = prevItem.total_assets !== undefined ? prevItem.total_assets : (prevWealth + prevDebt);
+          assetDelta = item.asset_delta !== undefined ? item.asset_delta : Number((assets - prevAssets).toFixed(2));
+          liabilityDelta = item.liability_delta_inr !== undefined ? item.liability_delta_inr : Number((debt - prevDebt).toFixed(2));
+        }
       } else {
         const isItemTradingDay = isTradingDay(item.date, 'NSE') || isTradingDay(item.date, 'NYSE');
         const isZeroPnlDay = !isItemTradingDay && !hasTx;
-        dailyPnl = isZeroPnlDay ? 0 : (item.daily_pnl !== undefined ? item.daily_pnl : (wCurr - prevWealth));
-        pct = isZeroPnlDay ? 0 : (prevWealth !== 0 ? Number(((dailyPnl / prevWealth) * 100).toFixed(2)) : 0);
-        wealth = isZeroPnlDay ? prevWealth : (wCurr || 0);
-        debt = item.debt !== undefined ? item.debt : ((item.loan || 0) + (item.credits || 0));
-        assets = isZeroPnlDay ? (prevWealth + debt) : (item.total_assets !== undefined ? item.total_assets : (wealth + debt));
+        if (isZeroPnlDay) {
+          // Ensure non-trading days with no transactions carry forward 100% identically across all categories
+          // so blue zero-P&L cards never show phantom category changes in breakdowns or shift subsequent deltas.
+          resolvedRow = { ...prevItem, date: item.date };
+          dailyPnl = 0;
+          pct = 0;
+          wealth = prevWealth;
+          debt = prevItem.debt !== undefined ? prevItem.debt : ((prevItem.loan || 0) + (prevItem.credits || 0));
+          assets = prevItem.total_assets !== undefined ? prevItem.total_assets : (prevWealth + debt);
+          assetDelta = 0;
+          liabilityDelta = 0;
+        } else {
+          dailyPnl = item.daily_pnl !== undefined ? item.daily_pnl : (wCurr - prevWealth);
+          pct = prevWealth !== 0 ? Number(((dailyPnl / prevWealth) * 100).toFixed(2)) : 0;
+          wealth = wCurr || 0;
+          debt = item.debt !== undefined ? item.debt : ((item.loan || 0) + (item.credits || 0));
+          assets = item.total_assets !== undefined ? item.total_assets : (wealth + debt);
 
-        const prevDebt = prevItem.debt !== undefined ? prevItem.debt : ((prevItem.loan || 0) + (prevItem.credits || 0));
-        const prevAssets = prevItem.total_assets !== undefined ? prevItem.total_assets : (prevWealth + prevDebt);
-        assetDelta = isZeroPnlDay ? 0 : Number((assets - prevAssets).toFixed(2));
-        liabilityDelta = isZeroPnlDay ? 0 : Number((debt - prevDebt).toFixed(2));
+          const prevDebt = prevItem.debt !== undefined ? prevItem.debt : ((prevItem.loan || 0) + (prevItem.credits || 0));
+          const prevAssets = prevItem.total_assets !== undefined ? prevItem.total_assets : (prevWealth + prevDebt);
+          assetDelta = Number((assets - prevAssets).toFixed(2));
+          liabilityDelta = Number((debt - prevDebt).toFixed(2));
+        }
       }
 
-      resultLogs.push({
-        log_date: item.date,
+      // Guard against sub-paisa float noise causing color/value mismatches
+      const normalizedDailyPnl = Math.abs(Number(dailyPnl.toFixed(2))) < 0.01 ? 0 : Number(dailyPnl.toFixed(2));
+      const normalizedPct = normalizedDailyPnl === 0 ? 0 : Number(pct);
+
+      const formattedEntry = {
+        log_date: resolvedRow.date,
         net_worth_inr: Number(wealth.toFixed(2)),
         total_assets_inr: Number(assets.toFixed(2)),
         liabilities_inr: Number(debt.toFixed(2)),
-        daily_pnl_inr: Number(dailyPnl.toFixed(2)),
-        pnl_percentage: Number(pct),
+        daily_pnl_inr: normalizedDailyPnl,
+        pnl_percentage: normalizedPct,
         asset_delta_inr: Number(assetDelta.toFixed(2)),
         liability_delta_inr: Number(liabilityDelta.toFixed(2)),
 
-        hdfc: Number((item.hdfc || 0).toFixed(2)),
-        indusind: Number((item.indusind || 0).toFixed(2)),
-        idfc: Number((item.idfc || 0).toFixed(2)),
-        rbl: Number((item.rbl || 0).toFixed(2)),
-        sbi: Number((item.sbi || 0).toFixed(2)),
-        federal: Number((item.federal || 0).toFixed(2)),
-        savings: Number((item.savings || 0).toFixed(2)),
-        mutual_funds: Number((item.mutual_funds || 0).toFixed(2)),
-        indian_stocks: Number((item.indian_stocks || 0).toFixed(2)),
-        us_stocks: Number((item.us_stocks || 0).toFixed(2)),
-        nps: Number((item.nps || 0).toFixed(2)),
-        epf: Number((item.epf || 0).toFixed(2)),
-        loan: Number((item.loan || 0).toFixed(2)),
-        credits: Number((item.credits || 0).toFixed(2)),
+        hdfc: Number((resolvedRow.hdfc || 0).toFixed(2)),
+        indusind: Number((resolvedRow.indusind || 0).toFixed(2)),
+        idfc: Number((resolvedRow.idfc || 0).toFixed(2)),
+        rbl: Number((resolvedRow.rbl || 0).toFixed(2)),
+        sbi: Number((resolvedRow.sbi || 0).toFixed(2)),
+        federal: Number((resolvedRow.federal || 0).toFixed(2)),
+        savings: Number((resolvedRow.savings || 0).toFixed(2)),
+        mutual_funds: Number((resolvedRow.mutual_funds || 0).toFixed(2)),
+        indian_stocks: Number((resolvedRow.indian_stocks || 0).toFixed(2)),
+        us_stocks: Number((resolvedRow.us_stocks || 0).toFixed(2)),
+        nps: Number((resolvedRow.nps || 0).toFixed(2)),
+        epf: Number((resolvedRow.epf || 0).toFixed(2)),
+        loan: Number((resolvedRow.loan || 0).toFixed(2)),
+        credits: Number((resolvedRow.credits || 0).toFixed(2)),
         debt: Number((debt || 0).toFixed(2)),
         wealth: Number((wealth || 0).toFixed(2)),
+        total_wealth: Number((wealth || 0).toFixed(2)),
+        total_assets: Number((assets || 0).toFixed(2)),
 
         breakdown: {
-          savings: item.savings || 0,
-          epf: item.epf || 0,
-          mutual_funds: item.mutual_funds || 0,
-          indian_stocks: item.indian_stocks || 0,
-          us_stocks: item.us_stocks || 0,
-          nps: item.nps || 0,
-          loan: item.loan || 0,
-          credits: item.credits || 0
+          savings: Number((resolvedRow.savings || 0).toFixed(2)),
+          epf: Number((resolvedRow.epf || 0).toFixed(2)),
+          mutual_funds: Number((resolvedRow.mutual_funds || 0).toFixed(2)),
+          indian_stocks: Number((resolvedRow.indian_stocks || 0).toFixed(2)),
+          us_stocks: Number((resolvedRow.us_stocks || 0).toFixed(2)),
+          nps: Number((resolvedRow.nps || 0).toFixed(2)),
+          loan: Number((resolvedRow.loan || 0).toFixed(2)),
+          credits: Number((resolvedRow.credits || 0).toFixed(2))
         },
         prev_breakdown: {
-          savings: prevItem.savings || 0,
-          epf: prevItem.epf || 0,
-          mutual_funds: prevItem.mutual_funds || 0,
-          indian_stocks: prevItem.indian_stocks || 0,
-          us_stocks: prevItem.us_stocks || 0,
-          nps: prevItem.nps || 0,
-          loan: prevItem.loan || 0,
-          credits: prevItem.credits || 0
+          savings: Number((prevItem.savings || 0).toFixed(2)),
+          epf: Number((prevItem.epf || 0).toFixed(2)),
+          mutual_funds: Number((prevItem.mutual_funds || 0).toFixed(2)),
+          indian_stocks: Number((prevItem.indian_stocks || 0).toFixed(2)),
+          us_stocks: Number((prevItem.us_stocks || 0).toFixed(2)),
+          nps: Number((prevItem.nps || 0).toFixed(2)),
+          loan: Number((prevItem.loan || 0).toFixed(2)),
+          credits: Number((prevItem.credits || 0).toFixed(2))
         }
-      });
+      };
+
+      resultLogs.push(formattedEntry);
+      prevEffectiveItem = { ...resolvedRow, total_wealth: wealth, wealth, total_assets: assets, debt };
     }
 
     // Optional downsampling and compact projection for Overview Trend Chart

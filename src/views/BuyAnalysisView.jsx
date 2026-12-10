@@ -11,6 +11,7 @@ import { AnimatedPage } from '../components/AnimatedPage';
 import SipPlanModal from '../components/SipPlanModal';
 import HoldingLogo from '../components/HoldingLogo';
 import axios from 'axios';
+import { extractErrorMessage } from '../utils/extractErrorMessage';
 
 const API_BASE = '/api';
 
@@ -975,7 +976,7 @@ export default function BuyAnalysisView({ embedded = false, onStatsChange, holdi
     }
   }, [onStatsChange]);
 
-  const fetchData = useCallback(async (force = false) => {
+  const fetchData = useCallback(async (force = false, retryAttempt = 0) => {
     try {
       if (!_clientBuyAnalysisCache || force) {
         setLoading(true);
@@ -1000,8 +1001,15 @@ export default function BuyAnalysisView({ embedded = false, onStatsChange, holdi
         onStatsChange({ strongBuy, buy, watch, total: validAnalyses.length });
       }
     } catch (err) {
+      const status = err?.response?.status;
+      if ((status === 502 || status === 503 || status === 504 || status === 429) && retryAttempt < 3) {
+        const delayMs = Math.min(1200 * Math.pow(2, retryAttempt), 6000);
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+        // On transient gateway errors, retry without force=true first so server warm cache succeeds cleanly
+        return fetchData(false, retryAttempt + 1);
+      }
       if (!_clientBuyAnalysisCache) {
-        setError(err.response?.data?.error || err.message || 'Failed to load buy analysis');
+        setError(extractErrorMessage(err, 'Failed to load buy analysis'));
       }
     } finally {
       setLoading(false);
@@ -1348,8 +1356,8 @@ export default function BuyAnalysisView({ embedded = false, onStatsChange, holdi
         ) : error ? (
           <div className="reports-card border border-red-500/30 rounded-2xl p-6 text-center">
             <AlertTriangle className="w-8 h-8 text-red-400 mx-auto mb-3" />
-            <p className="text-red-400 font-semibold">{error}</p>
-            <button onClick={() => fetchData(true)} className="mt-3 px-4 py-2 reports-subcard border border-[var(--border-color)] rounded-lg text-[var(--text-primary)] hover:bg-white/10 text-sm cursor-pointer">Retry</button>
+            <p className="text-red-400 font-semibold">{String(error)}</p>
+            <button onClick={() => fetchData(false)} className="mt-3 px-4 py-2 reports-subcard border border-[var(--border-color)] rounded-lg text-[var(--text-primary)] hover:bg-white/10 text-sm cursor-pointer">Retry</button>
           </div>
         ) : filteredAnalyses.length === 0 ? (
           <div className="reports-card rounded-2xl p-8 text-center text-[var(--text-muted)]">

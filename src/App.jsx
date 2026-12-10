@@ -12,6 +12,7 @@ import ErrorBoundary from './components/ErrorBoundary';
 import LoginView from './views/LoginView';
 import OverviewView from './views/OverviewView';
 import { lazyWithRetry } from './utils/lazyWithRetry';
+import { extractErrorMessage } from './utils/extractErrorMessage';
 
 // Code-split secondary views: loaded on demand with auto-retry and stale-bundle recovery
 const CalendarView = lazyWithRetry(() => import('./views/CalendarView'), 'CalendarView');
@@ -232,7 +233,7 @@ function AuthenticatedApp() {
           type: 'error',
           message: isUnreachableApi
             ? 'API server unavailable. Start the app with npm run dev to run the API and web app together.'
-            : 'Dashboard request failed: ' + (responseData?.error || err.message)
+            : 'Dashboard request failed: ' + extractErrorMessage(err)
         });
       }
     }
@@ -247,19 +248,21 @@ function AuthenticatedApp() {
     try {
       const refreshRes = await axios.post('/api/refresh-prices', { trigger });
       if (refreshRes.data?.queued) {
-        // Poll briefly until background login sync finishes, and only re-fetch dashboard if data changed
+        // Poll until background login sync finishes (delta pull + live prices + EOD catch-up)
         let updatedCount = 0;
-        for (let attempt = 0; attempt < 4; attempt++) {
-          await new Promise(resolve => setTimeout(resolve, 1500));
+        let missedEodRebuilt = false;
+        for (let attempt = 0; attempt < 20; attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 1200));
           try {
             const st = await axios.get('/api/refresh-prices/status');
             updatedCount = Number(st.data?.updatedCount) || 0;
+            missedEodRebuilt = Boolean(st.data?.missedEodRebuilt);
             if (!st.data?.active) break;
           } catch {
             break;
           }
         }
-        if (updatedCount > 0) {
+        if (updatedCount > 0 || missedEodRebuilt) {
           await fetchDashboardData(true, false);
         }
       } else {
@@ -276,7 +279,7 @@ function AuthenticatedApp() {
       if (!isSilent) {
         setToast({
           type: 'error',
-          message: 'Could not refresh prices: ' + (err.response?.data?.error || err.message)
+          message: 'Could not refresh prices: ' + extractErrorMessage(err)
         });
       }
     } finally {
@@ -458,11 +461,9 @@ function AuthenticatedApp() {
 
         <main className="flex-1 glass-card border border-slate-800 rounded-3xl overflow-y-auto w-full relative">
           <div className="p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto w-full">
-            <ErrorBoundary>
+            <ErrorBoundary key={currentView} resetKey={currentView}>
               <Suspense fallback={<ViewLoader />}>
-                <AnimatePresence mode="wait">
-                  {renderView()}
-                </AnimatePresence>
+                {renderView()}
               </Suspense>
             </ErrorBoundary>
           </div>

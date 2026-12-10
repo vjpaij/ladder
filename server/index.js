@@ -35,7 +35,7 @@ import {
 } from './services/priceEngine.js';
 import { createCloudBackup } from '../scripts/backup_manager.mjs';
 import { JWT_SECRET } from './middleware/auth.js';
-import { triggerEodRebuildIfPastDate, checkAndTriggerMissedEodRebuild } from './services/eodSync.js';
+import { triggerEodRebuildIfPastDate, checkAndTriggerMissedEodRebuild, reconcileRecentCloudDelta } from './services/eodSync.js';
 import { runComprehensiveSelfHealing, syncRecentNpsEodValuations, healLiabilityBalances } from './services/selfHealingService.js';
 import { processDueSips } from './services/sipEngine.js';
 import { initWalFlusher, flushWal, getWalStatus } from './services/walFlusherService.js';
@@ -58,7 +58,7 @@ import searchRouter from './routes/search.js';
 import reportsRouter from './routes/reports.js';
 import syncLogsRouter from './routes/syncLogs.js';
 import stockIntelligenceRouter, { runDailyStockAnalysisAudit, warmStockIntelligenceCache, invalidateStockIntelligenceCache } from './routes/stockIntelligence.js';
-import buyAnalysisRouter, { runBuyAnalysisEngine, invalidateBuyCache, reloadBuySnapshotFromDisk } from './routes/buyAnalysis.js';
+import buyAnalysisRouter, { runBuyAnalysisEngine, invalidateBuyCache, warmBuyAnalysisCache } from './routes/buyAnalysis.js';
 import stockLogosRouter from './routes/stockLogos.js';
 import tradingJournalRouter from './routes/tradingJournal.js';
 import { logSyncEvent } from './services/syncLogService.js';
@@ -393,15 +393,21 @@ app.listen(PORT, '0.0.0.0', async () => {
         }
       }
 
-      if (totalUpserted > 0 || totalPulled > 0) {
-        console.log(`[Startup Reconciliation] Complete. Synced: ${totalPulled} pulled to cache, ${totalUpserted} pushed to Supabase.`);
+      const deltaResult = await reconcileRecentCloudDelta({ force: true }).catch(() => ({ synced: false }));
+      if (totalUpserted > 0 || totalPulled > 0 || deltaResult?.synced) {
+        invalidateAllPortfolioCaches({
+          includeTransactions: false,
+          includeBuyAnalysis: false,
+          includeStockIntelligence: false
+        });
+        console.log(`[Startup Reconciliation] Complete. Synced: ${totalPulled} pulled to cache, ${totalUpserted} pushed to Supabase, deltaSynced=${Boolean(deltaResult?.synced)}.`);
       } else {
         console.log('[Startup Reconciliation] All write-through tables are in sync with Supabase.');
       }
     } catch (reconcileErr) {
       console.warn('[Startup Reconciliation Warning]:', reconcileErr.message);
     }
-  }, 5000);
+  }, 1500);
 
   // 1b. Prime liveQuoteCache from cached holdings on server boot (0 Supabase egress)
   try {
@@ -429,8 +435,11 @@ app.listen(PORT, '0.0.0.0', async () => {
       console.log(`[PriceEngine] Primed liveQuoteCache with ${primedCount} holdings from local cache on boot (0 egress).`);
     }
 
-    // Instant warm of stock intelligence analysis cache from disk snapshot (< 15ms)
-    await warmStockIntelligenceCache();
+    // Instant warm of stock intelligence & buy analysis snapshots from disk (< 100ms non-blocking)
+    await Promise.all([
+      warmStockIntelligenceCache(),
+      warmBuyAnalysisCache()
+    ]);
 
     // Deferred background sync for authoritative NAVs and active market quotes (15s delay, local dev only)
     // Guarantees cloud containers accept logins, pings, and dashboard queries with 0ms startup lag
@@ -701,16 +710,19 @@ app.listen(PORT, '0.0.0.0', async () => {
         }
 
         if (process.env.RENDER || process.env.NODE_ENV === 'production') {
-          console.log(`[EOD Scheduler] Cloud container detected: skipping child fork of rebuild_portfolio_eod.mjs (handled by scheduled CI/CD).`);
+          console.log(`[EOD Scheduler] Cloud container detected: running lightweight in-process EOD catch-up for ${label}...`);
+          const cloudCatchup = await checkAndTriggerMissedEodRebuild({ force: true }).catch(err => ({ error: err.message }));
           logSyncEvent({
             jobType: 'EOD_REBUILD',
             jobName: `EOD Valuation Rebuild (${label})`,
             scheduledTime: label,
             runTime: new Date().toISOString(),
-            status: 'SUCCESS',
+            status: cloudCatchup?.error ? 'FAILED' : 'SUCCESS',
             durationMs: Date.now() - startRebuild,
-            details: `Persisted holding closing prices. Rebuild fork bypassed for cloud memory safety.`,
-            error: null
+            details: cloudCatchup?.error
+              ? `Cloud EOD catch-up error: ${cloudCatchup.error}`
+              : `Persisted closing prices & ran in-process cloud EOD catch-up (${cloudCatchup?.synthesized || 0} day(s)).`,
+            error: cloudCatchup?.error || null
           });
           armNextRebuild();
           return;
@@ -732,6 +744,11 @@ app.listen(PORT, '0.0.0.0', async () => {
             error: code === 0 ? null : `Exit code ${code}`
           });
           if (code === 0) {
+            invalidateAllPortfolioCaches({
+              includeTransactions: false,
+              includeBuyAnalysis: false,
+              includeStockIntelligence: false
+            });
             Promise.all([
               runDailyStockAnalysisAudit({ trigger: label }).catch(err => console.warn('[Stock Analysis] EOD audit warning:', err.message)),
               runBuyAnalysisEngine({ forceRefresh: false }).catch(err => console.warn('[Buy Analysis] EOD audit warning:', err.message))
@@ -771,23 +788,28 @@ app.listen(PORT, '0.0.0.0', async () => {
     checkAndTriggerMissedEodRebuild().catch(() => {});
   }, 60 * 60 * 1000);
 
-  // Trigger daily Stock Analysis and Buy Analysis audit on server startup (local development only)
-  // Cloud containers defer restore of latest compressed EOD snapshots from Supabase storage (~675 KB, < 0.5% egress)
+  // Trigger daily Stock Analysis and Buy Analysis audit after initial dashboard settles (local development only)
+  // Cloud containers restore latest compressed EOD snapshots from Supabase storage (~675 KB, < 0.5% egress)
   if (!process.env.RENDER && process.env.NODE_ENV !== 'production') {
-    Promise.all([
-      runDailyStockAnalysisAudit({ trigger: 'BOOT' }).catch(err => console.warn('[Stock Analysis] Boot audit warning:', err.message)),
-      runBuyAnalysisEngine({ forceRefresh: false }).catch(err => console.warn('[Buy Analysis] Boot audit warning:', err.message))
-    ]).then(() => {
-      uploadStockIntelligenceSnapshotsToCloud().catch(() => {});
-    });
+    setTimeout(() => {
+      Promise.all([
+        runDailyStockAnalysisAudit({ trigger: 'BOOT' }).catch(err => console.warn('[Stock Analysis] Boot audit warning:', err.message)),
+        runBuyAnalysisEngine({ forceRefresh: false }).catch(err => console.warn('[Buy Analysis] Boot audit warning:', err.message))
+      ]).then(() => {
+        uploadStockIntelligenceSnapshotsToCloud().catch(() => {});
+      });
+    }, 20000);
   } else {
     setTimeout(async () => {
       try {
         const res = await restoreStockIntelligenceSnapshotsFromCloud();
         if (res.restored > 0) {
-          reloadBuySnapshotFromDisk();
           invalidateStockIntelligenceCache();
-          await warmStockIntelligenceCache();
+          invalidateBuyCache();
+          await Promise.all([
+            warmStockIntelligenceCache(),
+            warmBuyAnalysisCache()
+          ]);
         }
       } catch (_) {}
     }, 10000);

@@ -339,8 +339,12 @@ export default function CalendarView() {
 
   // Metrics summary (Win rate formatted to 2 decimal places precision)
   const totalRangePnl = useMemo(() => displayLogs.reduce((sum, item) => sum + (item.daily_pnl_inr || 0), 0), [displayLogs]);
-  const positiveDays = useMemo(() => displayLogs.filter(l => l.daily_pnl_inr > 0).length, [displayLogs]);
-  const negativeDays = useMemo(() => displayLogs.filter(l => l.daily_pnl_inr < 0).length, [displayLogs]);
+  const normalizeRoundedPnl = (val) => {
+    const rounded = Number((Number(val) || 0).toFixed(2));
+    return Math.abs(rounded) < 0.01 ? 0 : rounded;
+  };
+  const positiveDays = useMemo(() => displayLogs.filter(l => normalizeRoundedPnl(l.daily_pnl_inr) > 0).length, [displayLogs]);
+  const negativeDays = useMemo(() => displayLogs.filter(l => normalizeRoundedPnl(l.daily_pnl_inr) < 0).length, [displayLogs]);
   const winRate = useMemo(() => (displayLogs.length > 0 ? ((positiveDays / displayLogs.length) * 100).toFixed(2) : '0.00'), [displayLogs, positiveDays]);
 
   // Calculate Net Asset & Liability changes over the selected range
@@ -511,8 +515,9 @@ export default function CalendarView() {
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 max-h-[500px] overflow-y-auto p-2 pr-1 pb-1 custom-scrollbar">
                 {visibleLogs.map((log, i) => {
-                const isPos = log.daily_pnl_inr > 0;
-                const isNeg = log.daily_pnl_inr < 0;
+                const pnlVal = normalizeRoundedPnl(log.daily_pnl_inr);
+                const isPos = pnlVal > 0;
+                const isNeg = pnlVal < 0;
                 const isSelected = selectedLog && (selectedLog.period_key === log.period_key || selectedLog.log_date === log.log_date);
 
                 const d = new Date(log.log_date + 'T00:00:00');
@@ -696,8 +701,9 @@ export default function CalendarView() {
                 </thead>
                 <tbody className="[&>tr]:border-b [&>tr]:border-slate-800/40 text-xs font-mono">
                   {visibleLogs.map((log, i) => {
-                    const isPos = log.daily_pnl_inr > 0;
-                    const isNeg = log.daily_pnl_inr < 0;
+                    const pnlVal = normalizeRoundedPnl(log.daily_pnl_inr);
+                    const isPos = pnlVal > 0;
+                    const isNeg = pnlVal < 0;
                     const dateInfo = formatDetailedDate(log.log_date);
                     const isSelected = selectedLog && (selectedLog.period_key === log.period_key || selectedLog.log_date === log.log_date);
                     const previousLog = previousLogs.get(log.period_key || log.log_date);
@@ -951,8 +957,8 @@ export default function CalendarView() {
                     <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider block mb-0.5">
                       {modalLog.period_type === 'monthly' ? 'Monthly P&L' : modalLog.period_type === 'yearly' ? 'Annual P&L' : 'Daily P&L'}
                     </span>
-                    <span className={`text-sm font-black font-mono ${modalLog.daily_pnl_inr > 0 ? 'text-emerald-400' : modalLog.daily_pnl_inr < 0 ? 'text-rose-400' : 'text-blue-400'}`}>
-                      {modalLog.daily_pnl_inr > 0 ? '+' : ''}{formatMoney(modalLog.daily_pnl_inr)}
+                    <span className={`text-sm font-black font-mono ${normalizeRoundedPnl(modalLog.daily_pnl_inr) > 0 ? 'text-emerald-400' : normalizeRoundedPnl(modalLog.daily_pnl_inr) < 0 ? 'text-rose-400' : 'text-blue-400'}`}>
+                      {normalizeRoundedPnl(modalLog.daily_pnl_inr) > 0 ? '+' : ''}{formatMoney(normalizeRoundedPnl(modalLog.daily_pnl_inr))}
                     </span>
                   </div>
                 </div>

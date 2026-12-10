@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import axios from 'axios';
 import { useThemeAuth } from '../context/ThemeAuthContext';
+import { extractErrorMessage } from '../utils/extractErrorMessage';
 
 export default function ActionPlanModal({ isOpen, onClose }) {
   const { user, showConfirm, showPrompt, showError } = useThemeAuth();
@@ -162,7 +163,7 @@ export default function ActionPlanModal({ isOpen, onClose }) {
         return fetchPlan(cash, mode, retryAttempt + 1, forceRefresh);
       }
       console.error('[ActionPlanModal] Fetch error:', err);
-      setError(err.response?.data?.error || err.message || 'Failed to generate action plan');
+      setError(extractErrorMessage(err, 'Failed to generate action plan'));
     } finally {
       if (!signal?.aborted) {
         setLoading(false);

@@ -27,6 +27,7 @@ import { resolveEquitySector } from './buyAnalysisService.js';
 import { BUY_ANALYSIS_RULE_VERSION } from '../../routes/buyAnalysis.js';
 import { calculateMarketOpportunity } from './marketOpportunityEngine.js';
 import { resolveCanonicalBaseSymbol } from './symbolAliasService.js';
+import { loadScreenerBundleMap } from './screenerFundamentalsProvider.js';
 
 export function buildActionPlanCsv(plan = {}) {
   const rows = [[
@@ -336,19 +337,7 @@ export async function computeActionPlanBase({
 
   const { healedPriceMap } = validateAndHealStockData(enrichedHoldings, history, transactions);
 
-  const cacheDir = path.join(projectRoot, 'data', 'screener_cache');
-  const fundamentalsMap = {};
-  if (fs.existsSync(cacheDir)) {
-    try {
-      const files = fs.readdirSync(cacheDir);
-      for (const f of files) {
-        if (f.endsWith('.json')) {
-          const sym = f.slice(0, -5).toUpperCase();
-          try { fundamentalsMap[sym] = JSON.parse(fs.readFileSync(path.join(cacheDir, f), 'utf8')); } catch (_) {}
-        }
-      }
-    } catch (_) {}
-  }
+  const fundamentalsMap = loadScreenerBundleMap();
 
   let candleCache = {};
   const candleCachePath = path.join(projectRoot, 'data', 'daily_candles_cache.json');

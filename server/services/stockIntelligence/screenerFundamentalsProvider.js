@@ -558,6 +558,61 @@ export async function preloadAllHeldFundamentals(holdings = []) {
  * Bundles all usable cached Screener JSONs into a single gzip archive
  * (data/screener_fundamentals_bundle.json.gz) for zero-egress cloud & Render sync.
  */
+let _screenerBundleMap = null;
+
+/**
+ * Loads screener fundamentals into an in-memory symbol map from the compressed
+ * bundle (single fast gunzip+parse) plus any unbundled local JSON files.
+ */
+export function loadScreenerBundleMap({ forceReload = false } = {}) {
+  if (_screenerBundleMap && !forceReload) {
+    return _screenerBundleMap;
+  }
+
+  const bundle = {};
+  if (fs.existsSync(BUNDLE_FILE)) {
+    try {
+      const gz = fs.readFileSync(BUNDLE_FILE);
+      const parsedBundle = JSON.parse(zlib.gunzipSync(gz).toString('utf8'));
+      if (parsedBundle && typeof parsedBundle === 'object') {
+        for (const [sym, data] of Object.entries(parsedBundle)) {
+          if (isFundamentalsUsable(data)) {
+            bundle[sym.toUpperCase()] = data;
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[Screener Bundle] Failed to load bundle map:', err.message);
+    }
+  }
+
+  if (fs.existsSync(CACHE_DIR)) {
+    try {
+      for (const file of fs.readdirSync(CACHE_DIR)) {
+        if (!file.endsWith('.json')) continue;
+        const sym = file.slice(0, -5).toUpperCase();
+        if (bundle[sym]) continue;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(path.join(CACHE_DIR, file), 'utf8'));
+          if (isFundamentalsUsable(parsed)) {
+            bundle[sym] = parsed;
+          }
+        } catch { /* skip malformed file */ }
+      }
+    } catch { /* ignore */ }
+  }
+
+  _screenerBundleMap = bundle;
+  return _screenerBundleMap;
+}
+
+export function upsertScreenerBundleEntry(symbol, parsed) {
+  if (!symbol || !isFundamentalsUsable(parsed)) return;
+  if (_screenerBundleMap) {
+    _screenerBundleMap[String(symbol).toUpperCase().trim()] = parsed;
+  }
+}
+
 export function buildScreenerFundamentalsBundle() {
   if (!fs.existsSync(CACHE_DIR)) return { count: 0, bytes: 0 };
   const bundle = {};
@@ -573,6 +628,7 @@ export function buildScreenerFundamentalsBundle() {
   }
   const count = Object.keys(bundle).length;
   if (count === 0) return { count: 0, bytes: 0 };
+  _screenerBundleMap = bundle;
   const gz = zlib.gzipSync(JSON.stringify(bundle));
   const tmpFile = `${BUNDLE_FILE}.tmp`;
   fs.writeFileSync(tmpFile, gz);
@@ -609,12 +665,4 @@ export function hydrateScreenerCacheFromBundle({ overwrite = false } = {}) {
   }
 }
 
-// Auto-hydrate on module load when data/screener_cache is missing or sparse (e.g. cloud boot)
-try {
-  const existingCount = fs.existsSync(CACHE_DIR)
-    ? fs.readdirSync(CACHE_DIR).filter(f => f.endsWith('.json')).length
-    : 0;
-  if (existingCount < 100 && fs.existsSync(BUNDLE_FILE)) {
-    hydrateScreenerCacheFromBundle();
-  }
-} catch { /* ignore */ }
+// Bundle hydration is performed lazily in RAM via loadScreenerBundleMap() to keep cold boot non-blocking.

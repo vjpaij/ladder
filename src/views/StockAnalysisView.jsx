@@ -33,6 +33,7 @@ import { useThemeAuth } from '../context/ThemeAuthContext';
 import HoldingLogo from '../components/HoldingLogo';
 import BuyAnalysisView, { getClientBuyAnalysisCache } from './BuyAnalysisView';
 import ActionPlanModal from '../components/ActionPlanModal';
+import { extractErrorMessage } from '../utils/extractErrorMessage';
 
 const STATE_META = {
   NORMAL: {
@@ -177,7 +178,7 @@ export default function StockAnalysisView({ holdings = [], onSelectHolding, onRe
   const [savingConfig, setSavingConfig] = useState(false);
   const [configMessage, setConfigMessage] = useState('');
 
-  const reload = async (silent = false, forceServerRefresh = false, refreshPrices = false) => {
+  const reload = async (silent = false, forceServerRefresh = false, refreshPrices = false, retryAttempt = 0) => {
     // silent=true: background refresh (spinner only); false: full loading state
     if (silent) {
       setRefreshing(true);
@@ -191,7 +192,7 @@ export default function StockAnalysisView({ holdings = [], onSelectHolding, onRe
         try {
           await axios.post('/api/refresh-prices', { trigger: 'MANUAL', equityOnly: true });
         } catch (refreshError) {
-          priceRefreshWarning = `Live price refresh failed; showing the latest available data. ${refreshError.response?.data?.error || refreshError.message}`;
+          priceRefreshWarning = `Live price refresh failed; showing the latest available data. ${extractErrorMessage(refreshError)}`;
         }
       }
       if (typeof onRefresh === 'function') {
@@ -210,7 +211,13 @@ export default function StockAnalysisView({ holdings = [], onSelectHolding, onRe
         showSuccess('Stock analysis refreshed with latest market prices.');
       }
     } catch (err) {
-      setError(err.response?.data?.error || err.message || 'Could not load stock analysis.');
+      const status = err?.response?.status;
+      if ((status === 502 || status === 503 || status === 504 || status === 429) && retryAttempt < 3) {
+        const delayMs = Math.min(1200 * Math.pow(2, retryAttempt), 6000);
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+        return reload(silent, false, false, retryAttempt + 1);
+      }
+      setError(extractErrorMessage(err, 'Could not load stock analysis.'));
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -599,9 +606,18 @@ export default function StockAnalysisView({ holdings = [], onSelectHolding, onRe
               </div>
 
             {error && (
-              <div className="rounded-2xl border border-rose-500/30 bg-rose-500/10 p-3.5 text-xs text-rose-300 flex items-center gap-2">
-                <AlertOctagon className="w-4 h-4 shrink-0 text-rose-400" />
-                <span>{error}</span>
+              <div className="rounded-2xl border border-rose-500/30 bg-rose-500/10 p-3.5 text-xs text-rose-300 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 min-w-0">
+                  <AlertOctagon className="w-4 h-4 shrink-0 text-rose-400" />
+                  <span className="break-words">{String(error)}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => reload(false, false, false)}
+                  className="px-3 py-1.5 rounded-lg border border-rose-400/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 font-semibold shrink-0 cursor-pointer"
+                >
+                  Retry
+                </button>
               </div>
             )}
 

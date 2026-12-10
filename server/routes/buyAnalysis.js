@@ -28,7 +28,7 @@ import { buildCandidateUniverse, addToWatchlist, removeFromWatchlist, loadWatchl
 import { batchComputeEarningsCatalysts, getFullEarningsCalendar } from '../services/stockIntelligence/earningsCatalystService.js';
 import { fetchNewsSignals, loadNewsCache, buildUniverseNewsMap } from '../services/stockIntelligence/newsIntelService.js';
 import { loadSipPlan, buildSipPlan, shouldGenerateSipPlan } from '../services/stockIntelligence/sipPositionBuilder.js';
-import { fetchCompanyFundamentals, isFundamentalsUsable, buildScreenerFundamentalsBundle, hydrateScreenerCacheFromBundle } from '../services/stockIntelligence/screenerFundamentalsProvider.js';
+import { fetchCompanyFundamentals, isFundamentalsUsable, buildScreenerFundamentalsBundle, loadScreenerBundleMap, upsertScreenerBundleEntry } from '../services/stockIntelligence/screenerFundamentalsProvider.js';
 import { logSyncEvent } from '../services/syncLogService.js';
 
 const router = express.Router();
@@ -63,31 +63,9 @@ registerCacheInvalidator('buyAnalysis', invalidateBuyCache);
 let _fundamentalsCacheMap = null;
 
 function loadCachedFundamentalsForSymbols(symbols = []) {
-  const cacheDir = path.join(process.cwd(), 'data', 'screener_cache');
-  const existingFiles = fs.existsSync(cacheDir)
-    ? fs.readdirSync(cacheDir).filter(f => f.endsWith('.json'))
-    : [];
-  if (existingFiles.length < 100) {
-    hydrateScreenerCacheFromBundle();
-  }
-  if (!fs.existsSync(cacheDir)) return {};
-
-  if (!_fundamentalsCacheMap) {
-    _fundamentalsCacheMap = {};
-    try {
-      const files = fs.readdirSync(cacheDir);
-      for (const file of files) {
-        if (!file.endsWith('.json')) continue;
-        const sym = file.slice(0, -5).toUpperCase();
-        try {
-          const parsed = JSON.parse(fs.readFileSync(path.join(cacheDir, file), 'utf8'));
-          if (isFundamentalsUsable(parsed)) {
-            _fundamentalsCacheMap[sym] = parsed;
-          }
-        } catch (_) {}
-      }
-    } catch (_) {}
-  }
+  // Single fast in-memory bundle lookup (<80ms cold once, 0ms warm) instead of 3,265 synchronous disk reads
+  _fundamentalsCacheMap = loadScreenerBundleMap();
+  if (!symbols || symbols.length === 0) return { ..._fundamentalsCacheMap };
 
   const result = {};
   for (const sym of symbols) {
@@ -103,9 +81,12 @@ function loadCachedFundamentalsForSymbols(symbols = []) {
 let _isWarmingInProgress = false;
 let _backgroundQueue = [];
 let _warmingTimeout = null;
+let _warmingUpdatedCount = 0;
 const _attemptedWarmingSymbols = new Set();
 
 function triggerBackgroundWarming(candidates = []) {
+  // Never spawn background Screener/historical scraping queues inside memory-constrained cloud containers
+  if (process.env.RENDER) return;
   for (const c of candidates) {
     if (_backgroundQueue.length >= 30) break;
     if (c?.symbol && !_attemptedWarmingSymbols.has(c.symbol) && !_backgroundQueue.some(q => q.symbol === c.symbol)) {
@@ -116,7 +97,7 @@ function triggerBackgroundWarming(candidates = []) {
 }
 
 async function processNextWarmingItem() {
-  if (_isWarmingInProgress || _backgroundQueue.length === 0) return;
+  if (process.env.RENDER || _isWarmingInProgress || _backgroundQueue.length === 0) return;
   _isWarmingInProgress = true;
 
   try {
@@ -129,8 +110,10 @@ async function processNextWarmingItem() {
       } catch (_) {}
       try {
         const f = await fetchCompanyFundamentals(sym);
-        if (f && ['AVAILABLE', 'PARTIAL'].includes(f.status) && _fundamentalsCacheMap) {
-          _fundamentalsCacheMap[sym] = f;
+        if (f && ['AVAILABLE', 'PARTIAL'].includes(f.status)) {
+          upsertScreenerBundleEntry(sym, f);
+          if (_fundamentalsCacheMap) _fundamentalsCacheMap[sym] = f;
+          _warmingUpdatedCount++;
         }
       } catch (_) {}
     }
@@ -140,11 +123,59 @@ async function processNextWarmingItem() {
     if (_backgroundQueue.length > 0) {
       _warmingTimeout = setTimeout(processNextWarmingItem, 1500);
     } else {
-      try { buildScreenerFundamentalsBundle(); } catch (_) {}
-      _buyAnalysisCacheTimestamp = 0; // Trigger SWR refresh on next read so warmed fundamentals surface
+      if (_warmingUpdatedCount > 0) {
+        _warmingUpdatedCount = 0;
+        try { buildScreenerFundamentalsBundle(); } catch (_) {}
+        _buyAnalysisCacheTimestamp = 0; // Trigger SWR refresh on next read so warmed fundamentals surface
+      }
       console.log('[Buy Analysis] Background warming queue completed.');
     }
   }
+}
+
+let _warmBuyPromise = null;
+
+export async function warmBuyAnalysisCache() {
+  if (_buyAnalysisCache && _buyAnalysisCache.ruleVersion === BUY_ANALYSIS_RULE_VERSION) {
+    return true;
+  }
+  if (_warmBuyPromise) return _warmBuyPromise;
+  _warmBuyPromise = (async () => {
+    try {
+      let raw = null;
+      if (fs.existsSync(SNAPSHOT_FILE)) {
+        raw = await fs.promises.readFile(SNAPSHOT_FILE, 'utf8');
+      } else {
+        const gzPath = SNAPSHOT_FILE + '.gz';
+        if (fs.existsSync(gzPath)) {
+          const gzBuf = await fs.promises.readFile(gzPath);
+          const unzipped = await new Promise((resolve, reject) =>
+            zlib.gunzip(gzBuf, (err, out) => (err ? reject(err) : resolve(out)))
+          );
+          raw = unzipped.toString('utf8');
+          if (!process.env.RENDER) {
+            await fs.promises.writeFile(SNAPSHOT_FILE, raw, 'utf8').catch(() => {});
+          }
+          console.log('[Buy Analysis] Restored buy_analysis_snapshot.json from seed gz archive.');
+        }
+      }
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.analyses) && parsed.analyses.length > 0 && parsed.ruleVersion === BUY_ANALYSIS_RULE_VERSION) {
+          _buyAnalysisCache = parsed;
+          _buyAnalysisCacheTimestamp = Date.now();
+          console.log(`[Buy Analysis] Warmed verified snapshot (${parsed.ruleVersion}, ${parsed.analyses.length} candidates)`);
+          return true;
+        }
+      }
+    } catch (err) {
+      console.warn('[Buy Analysis] Async snapshot warmup warning:', err.message);
+    }
+    return false;
+  })().finally(() => {
+    _warmBuyPromise = null;
+  });
+  return _warmBuyPromise;
 }
 
 export function reloadBuySnapshotFromDisk() {
@@ -173,9 +204,6 @@ export function reloadBuySnapshotFromDisk() {
   return false;
 }
 
-// Load disk snapshot on server boot for instant 0ms responses, verifying ruleVersion
-reloadBuySnapshotFromDisk();
-
 // ─────────────────────────────────────────────────────────────────────────────
 // GET /api/buy-analysis/sync-status
 // Real-time background sync and universe health monitor
@@ -197,23 +225,78 @@ router.get('/buy-analysis/sync-status', authenticateToken, (req, res) => {
 // runBuyAnalysisEngine — Core calculation engine for buy opportunity radar
 // Can be invoked by HTTP route, EOD rebuild scheduler, or server boot
 // ─────────────────────────────────────────────────────────────────────────────
+async function reconcileBuyAnalysisWithLiveHoldings(payload) {
+  if (!payload || !Array.isArray(payload.analyses)) return payload;
+  try {
+    const holdings = await db.select('holdings');
+    const holdingMap = new Map();
+    for (const h of (holdings || [])) {
+      if (h.category_id !== 'in_stocks' || Number(h.quantity) <= 0 || String(h.status || '').toUpperCase() === 'REDEEMED') continue;
+      const clean = String(h.symbol || '').replace(/\.(NS|BO)$/i, '').toUpperCase();
+      if (clean) holdingMap.set(clean, h);
+    }
+
+    const updatedAnalyses = payload.analyses.map(item => {
+      const clean = String(item.symbol || '').replace(/\.(NS|BO)$/i, '').toUpperCase();
+      const held = holdingMap.get(clean);
+      const quote = liveQuoteCache?.get(clean) || liveQuoteCache?.get(`${clean}.NS`) || liveQuoteCache?.get(`${clean}.BO`);
+      const livePrice = held
+        ? (resolveHoldingPrice(held, quote) || Number(quote?.price) || 0)
+        : (Number(quote?.price || quote?.nse_price || quote?.bse_price) || 0);
+
+      const cmp = livePrice > 0 ? Math.round(livePrice * 100) / 100 : (Number(item.cmp ?? item.currentPrice) || 0);
+      const inPortfolio = Boolean(held);
+      const ema50 = Number(item.ema50) || 0;
+      const ema50DistancePct = ema50 > 0 && cmp > 0 ? Number((((cmp - ema50) / ema50) * 100).toFixed(2)) : item.ema50DistancePct;
+
+      if (cmp === item.cmp && inPortfolio === item.inPortfolio && (!held || Number(held.quantity) === Number(item.portfolioQuantity))) {
+        return item;
+      }
+
+      return {
+        ...item,
+        cmp,
+        currentPrice: cmp,
+        ema50DistancePct,
+        inPortfolio,
+        portfolioQuantity: held ? Number(held.quantity) || 0 : 0,
+        portfolioAvgPrice: held ? Number(held.avg_buy_price) || 0 : 0
+      };
+    });
+
+    return {
+      ...payload,
+      reconciledAt: new Date().toISOString(),
+      analyses: updatedAnalyses
+    };
+  } catch (err) {
+    console.warn('[Buy Analysis] Live reconcile warning:', err.message);
+    return payload;
+  }
+}
+
 export async function runBuyAnalysisEngine({ forceRefresh = false } = {}) {
   const now = Date.now();
 
-  // 1. Instant serve from in-memory cache if fresh (< 1ms)
-  if (!forceRefresh && _buyAnalysisCache && _buyAnalysisCache.ruleVersion === BUY_ANALYSIS_RULE_VERSION && (now - _buyAnalysisCacheTimestamp < BUY_CACHE_TTL_MS)) {
-    return _buyAnalysisCache;
+  if (!_buyAnalysisCache) {
+    await warmBuyAnalysisCache();
   }
 
-  // 2. Stale-While-Revalidate: If we have an existing verified snapshot/cache and forceRefresh is false,
-  // return it immediately to guarantee sub-10ms response and kick off background re-evaluation.
+  // 1. Instant serve from in-memory cache if fresh (< 15ms live-reconciled)
+  if (!forceRefresh && _buyAnalysisCache && _buyAnalysisCache.ruleVersion === BUY_ANALYSIS_RULE_VERSION && (now - _buyAnalysisCacheTimestamp < BUY_CACHE_TTL_MS)) {
+    return await reconcileBuyAnalysisWithLiveHoldings(_buyAnalysisCache);
+  }
+
+  // 2. Stale-While-Revalidate: serve reconciled snapshot immediately; revalidate quietly in background (never block HTTP; skip background heavy loop in 512MB Render unless >6h stale)
   if (!forceRefresh && _buyAnalysisCache && _buyAnalysisCache.ruleVersion === BUY_ANALYSIS_RULE_VERSION) {
-    if (!_buyAnalysisInFlightPromise) {
+    const ageMs = now - _buyAnalysisCacheTimestamp;
+    const allowBgRefresh = !process.env.RENDER || ageMs > 6 * 60 * 60 * 1000;
+    if (allowBgRefresh && !_buyAnalysisInFlightPromise) {
       _buyAnalysisInFlightPromise = _executeBuyAnalysisEngine({ forceRefresh: false })
         .catch(err => console.warn('[Buy Analysis] Background revalidation warning:', err.message))
         .finally(() => { _buyAnalysisInFlightPromise = null; });
     }
-    return _buyAnalysisCache;
+    return await reconcileBuyAnalysisWithLiveHoldings(_buyAnalysisCache);
   }
 
   // 3. Deduplicate in-flight requests (prevent duplicate concurrent calculation passes)
@@ -222,6 +305,14 @@ export async function runBuyAnalysisEngine({ forceRefresh = false } = {}) {
   }
 
   _buyAnalysisInFlightPromise = _executeBuyAnalysisEngine({ forceRefresh })
+    .catch(async err => {
+      // Never cascade a 502/500 when a verified cached snapshot can be reconciled cleanly
+      if (_buyAnalysisCache && _buyAnalysisCache.ruleVersion === BUY_ANALYSIS_RULE_VERSION) {
+        console.warn('[Buy Analysis] Recomputation failed, serving live-reconciled cache:', err.message);
+        return await reconcileBuyAnalysisWithLiveHoldings(_buyAnalysisCache);
+      }
+      throw err;
+    })
     .finally(() => { _buyAnalysisInFlightPromise = null; });
 
   return _buyAnalysisInFlightPromise;
@@ -230,11 +321,16 @@ export async function runBuyAnalysisEngine({ forceRefresh = false } = {}) {
 async function _executeBuyAnalysisEngine({ forceRefresh = false } = {}) {
   const startTime = Date.now();
 
-  // Load holdings, price history, live Chartink breakouts, and transactions
+  const chartinkPromise = Promise.race([
+    fetchChartinkBreakouts({ forceRefresh }).catch(() => []),
+    new Promise(resolve => setTimeout(() => resolve([]), 3500))
+  ]);
+
+  // Load holdings, price history, bounded Chartink breakouts, and transactions
   const [holdings, history, chartinkCandidates, transactions] = await Promise.all([
     db.select('holdings'),
     loadHistoricalPricesAsync(),
-    fetchChartinkBreakouts({ forceRefresh }),
+    chartinkPromise,
     db.select('transactions')
   ]);
 
@@ -255,8 +351,15 @@ async function _executeBuyAnalysisEngine({ forceRefresh = false } = {}) {
 
   const today = getTodayIST();
 
-  // Build candidate universe (active portfolio + recently sold in past 90d / crash exits + NSE500 + watchlist)
-  const candidates = buildCandidateUniverse(enrichedHoldings, chartinkCandidates, transactions, { asOfDate: today });
+  // Load fundamentals from in-memory bundle first so universe builder reuses it with 0 extra disk reads
+  const fundamentalsBundle = loadScreenerBundleMap();
+
+  // Build candidate universe (active portfolio + recently sold in past 90d + NSE500 + watchlist)
+  const candidates = buildCandidateUniverse(enrichedHoldings, chartinkCandidates, transactions, {
+    asOfDate: today,
+    historyMap: history,
+    fundamentalsMap: fundamentalsBundle
+  });
 
   // For portfolio stocks, use live prices from enriched holdings; for all candidates, check liveQuoteCache
   const enrichedCandidates = candidates.map(c => {
@@ -276,7 +379,7 @@ async function _executeBuyAnalysisEngine({ forceRefresh = false } = {}) {
     return c;
   });
 
-  // Load fundamentals from in-memory cache
+  // Filter fundamentals map for candidate symbols (fast O(1) per symbol in RAM)
   const symbols = enrichedCandidates.map(c => c.symbol);
   const fundamentalsMap = loadCachedFundamentalsForSymbols(symbols);
 
@@ -383,30 +486,32 @@ router.get('/buy-analysis', authenticateToken, async (req, res) => {
 
     const cachedOrFresh = await runBuyAnalysisEngine({ forceRefresh });
 
-    // Defensive output gate: Ensure no disqualified microcaps (< ₹1000 Cr) or penny stocks (< ₹20) escape to UI
-    if (cachedOrFresh?.analyses) {
-      cachedOrFresh.analyses = cachedOrFresh.analyses.filter(a => {
-        const mcap = Number(a.marketCapCr ?? a.marketCap) || 0;
-        const price = Number(a.currentPrice ?? a.cmp) || 0;
-        if (mcap > 0 && mcap < 1000) return false;
-        if (price > 0 && price < 20.00) return false;
-        return true;
-      });
-      if (cachedOrFresh.summary) {
-        cachedOrFresh.summary.totalAnalyzed = cachedOrFresh.analyses.length;
-      }
-    }
+    // Defensive output gate: Ensure no disqualified microcaps (< ₹1000 Cr) or penny stocks (< ₹20) escape to UI without mutating cache
+    const validAnalyses = (cachedOrFresh?.analyses || []).filter(a => {
+      const mcap = Number(a.marketCapCr ?? a.marketCap) || 0;
+      const price = Number(a.currentPrice ?? a.cmp) || 0;
+      if (mcap > 0 && mcap < 1000) return false;
+      if (price > 0 && price < 20.00) return false;
+      return true;
+    });
+    const baseResponse = {
+      ...cachedOrFresh,
+      analyses: validAnalyses,
+      summary: cachedOrFresh?.summary
+        ? { ...cachedOrFresh.summary, totalAnalyzed: validAnalyses.length }
+        : cachedOrFresh?.summary
+    };
 
     // Apply optional filters on the fly
     if (signalFilter || sourceFilter) {
-      const filtered = cachedOrFresh.analyses.filter(a => {
+      const filtered = validAnalyses.filter(a => {
         const matchSignal = !signalFilter || a.buySignal === signalFilter;
         const matchSource = !sourceFilter || a.source.includes(sourceFilter);
         return matchSignal && matchSource;
       });
-      return res.json({ ...cachedOrFresh, analyses: filtered, filteredCount: filtered.length });
+      return res.json({ ...baseResponse, analyses: filtered, filteredCount: filtered.length });
     }
-    return res.json(cachedOrFresh);
+    return res.json(baseResponse);
   } catch (error) {
     console.error('[Buy Analysis] Failed:', error.message);
     res.status(500).json({ error: 'Buy analysis could not be loaded.', details: error.message });

@@ -12,12 +12,12 @@ import { getTodayIST, getLastTradingDay } from '../services/marketCalendar.js';
 import { invalidateBuyCache } from './buyAnalysis.js';
 import { invalidateStockIntelligenceCache } from './stockIntelligence.js';
 import { processDueSips } from '../services/sipEngine.js';
-import { checkAndTriggerMissedEodRebuild } from '../services/eodSync.js';
+import { checkAndTriggerMissedEodRebuild, reconcileRecentCloudDelta } from '../services/eodSync.js';
 import { authenticateToken } from '../middleware/auth.js';
 import { logSyncEvent } from '../services/syncLogService.js';
 import { invalidateAllPortfolioCaches } from '../services/cacheCoordinator.js';
 
-let _loginSyncState = { active: false, lastCompletedAt: 0, updatedCount: 0 };
+let _loginSyncState = { active: false, lastCompletedAt: 0, updatedCount: 0, missedEodRebuilt: false };
 
 const router = express.Router();
 
@@ -250,7 +250,7 @@ router.post('/refresh-prices', authenticateToken, async (req, res) => {
   const isLogin = req.body?.trigger === 'LOGIN' || req.query?.trigger === 'LOGIN';
 
   if (isLogin) {
-    _loginSyncState = { ..._loginSyncState, active: true, updatedCount: 0 };
+    _loginSyncState = { ..._loginSyncState, active: true, updatedCount: 0, missedEodRebuilt: false };
     // Fast-path: Return immediately so login and dashboard render are 100% unblocked (0ms latency)
     res.json({
       success: true,
@@ -259,43 +259,38 @@ router.post('/refresh-prices', authenticateToken, async (req, res) => {
       startedAt: startTime
     });
 
-    // Execute background quote refresh and missed EOD checks asynchronously without blocking client
+    // Execute cloud delta sync, live quote refresh, and missed EOD catch-up asynchronously
     setImmediate(async () => {
       let totalUpdated = 0;
+      let missedEodRebuilt = false;
       try {
-        await loadHistoricalPricesAsync();
-        const result = await refreshActiveHoldingsPrices({ forceAll: true, marketSession: 'ALL', persistToDb: true });
-        totalUpdated += Number(result?.updatedCount) || 0;
-
-        // Throttled (15m) recent historical close, NAV & liability healing on login
-        const shouldDeepHeal = !_loginSyncState.lastCompletedAt || (Date.now() - _loginSyncState.lastCompletedAt > 15 * 60 * 1000);
-        if (shouldDeepHeal && !process.env.RENDER && process.env.NODE_ENV !== 'production') {
-          const liabHeal = await healLiabilityBalances().catch(() => ({ healed: 0 }));
-          const histHeal = await healRecentHistoricalPrices({ triggerEodSync: true }).catch(() => ({ updated: 0 }));
-          if (liabHeal.healed > 0 && !(histHeal.updated > 0)) {
-            const lastDay = getLastTradingDay(getTodayIST(), 'NSE');
-            try {
-              const { fork } = await import('node:child_process');
-              const scriptPath = (await import('node:path')).default.join(process.cwd(), 'scripts', 'rebuild_portfolio_eod.mjs');
-              const child = fork(scriptPath, [`--from=${lastDay}`, '--no-heal'], { stdio: 'ignore' });
-              await new Promise(resolve => child.on('exit', resolve));
-            } catch (_) {}
-          }
-          totalUpdated += (Number(liabHeal.healed) || 0) + (Number(histHeal.updated) || 0);
+        // 1. Pull any missed pnl_history, transactions, or updated holdings from Supabase first (<200ms delta)
+        const deltaResult = await reconcileRecentCloudDelta({ force: true }).catch(() => ({ synced: false }));
+        if (deltaResult?.synced) {
+          totalUpdated += (Number(deltaResult.pnlPulled) || 0) + (Number(deltaResult.txPulled) || 0) + (Number(deltaResult.holdingsUpdated) || 0) + (Number(deltaResult.liabilitiesUpdated) || 0);
         }
 
+        // 2. Refresh live market prices & NAVs into RAM (Rule 18: persistToDb=false avoids 90+ slow sequential DB PATCHes)
+        await loadHistoricalPricesAsync();
+        const result = await refreshActiveHoldingsPrices({ forceAll: true, marketSession: 'ALL', persistToDb: false });
+        totalUpdated += Number(result?.updatedCount) || 0;
+
+        // 3. Fast in-process EOD catch-up for any missed days (safe for both Cloud & Local, ~2s)
         let missedEodStatus = null;
         try {
-          missedEodStatus = await checkAndTriggerMissedEodRebuild({ waitForCompletion: false });
-          if (missedEodStatus?.rebuilt || missedEodStatus?.triggeredAsync) totalUpdated++;
+          missedEodStatus = await checkAndTriggerMissedEodRebuild({ waitForCompletion: true });
+          if (missedEodStatus?.rebuilt || missedEodStatus?.triggeredAsync) {
+            missedEodRebuilt = Boolean(missedEodStatus?.rebuilt);
+            totalUpdated++;
+          }
         } catch (_) {}
 
-        // Only invalidate summary/holdings/daily-pnl caches when prices/balances actually changed; never wipe buyAnalysis
-        if (totalUpdated > 0) {
+        // Only invalidate summary/holdings/daily-pnl caches when prices/balances/EOD actually changed; never wipe Buy/Stock Intelligence caches
+        if (totalUpdated > 0 || missedEodRebuilt) {
           invalidateAllPortfolioCaches({
             includeTransactions: false,
             includeBuyAnalysis: false,
-            includeStockIntelligence: true,
+            includeStockIntelligence: false,
             includeBenchmark: false
           });
         }
@@ -308,12 +303,36 @@ router.post('/refresh-prices', authenticateToken, async (req, res) => {
           runTime: new Date().toISOString(),
           status: 'SUCCESS',
           durationMs,
-          details: `Checked live quotes and NAVs (${totalUpdated} change(s)).${missedEodStatus?.needed ? ' Catch-up EOD rebuild launched.' : ''}`
+          details: `Checked live quotes, cloud delta & EOD (${totalUpdated} change(s)).${missedEodRebuilt ? ' Missed EOD dates synced.' : ''}`
         });
       } catch (bgErr) {
         console.warn('[RefreshPrices:LoginBackground] Warning:', bgErr.message);
       } finally {
-        _loginSyncState = { active: false, lastCompletedAt: Date.now(), updatedCount: totalUpdated };
+        const prevCompletedAt = _loginSyncState.lastCompletedAt;
+        _loginSyncState = { active: false, lastCompletedAt: Date.now(), updatedCount: totalUpdated, missedEodRebuilt };
+
+        // 4. Defer heavy local historical/liability audit until after UI login sync finishes (15m throttle)
+        const shouldDeepHeal = !prevCompletedAt || (Date.now() - prevCompletedAt > 15 * 60 * 1000);
+        if (shouldDeepHeal && !process.env.RENDER && process.env.NODE_ENV !== 'production') {
+          setImmediate(async () => {
+            try {
+              const liabHeal = await healLiabilityBalances().catch(() => ({ healed: 0 }));
+              const histHeal = await healRecentHistoricalPrices({ triggerEodSync: true }).catch(() => ({ updated: 0 }));
+              if (liabHeal.healed > 0 && !(histHeal.updated > 0)) {
+                const lastDay = getLastTradingDay(getTodayIST(), 'NSE');
+                try {
+                  const { fork } = await import('node:child_process');
+                  const scriptPath = (await import('node:path')).default.join(process.cwd(), 'scripts', 'rebuild_portfolio_eod.mjs');
+                  const child = fork(scriptPath, [`--from=${lastDay}`, '--no-heal'], { stdio: 'ignore' });
+                  await new Promise(resolve => child.on('exit', resolve));
+                } catch (_) {}
+              }
+              if ((Number(liabHeal.healed) || 0) + (Number(histHeal.updated) || 0) > 0) {
+                invalidateAllPortfolioCaches({ includeTransactions: false, includeBuyAnalysis: false, includeStockIntelligence: false, includeBenchmark: false });
+              }
+            } catch (_) {}
+          });
+        }
       }
     });
     return;
@@ -409,11 +428,11 @@ router.post('/refresh-prices', authenticateToken, async (req, res) => {
       console.warn('[RefreshPrices NPS Status Warning]:', npsErr.message);
     }
 
-    // Invalidate all server-side caches so next poll gets fresh data
+    // Invalidate portfolio/calendar caches cleanly without destroying precomputed Stock/Buy Analysis snapshots (they reconcile live prices dynamically)
     invalidateAllPortfolioCaches({
       includeTransactions: true,
-      includeBuyAnalysis: true,
-      includeStockIntelligence: true,
+      includeBuyAnalysis: false,
+      includeStockIntelligence: false,
       includeBenchmark: true
     });
     res.json({ success: true, ...result, missedEodStatus, npsStatus });

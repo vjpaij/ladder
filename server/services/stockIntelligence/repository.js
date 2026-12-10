@@ -3,7 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import zlib from 'node:zlib';
 import { supabaseAdmin } from '../../supabaseAdminClient.js';
-import { hydrateScreenerCacheFromBundle } from './screenerFundamentalsProvider.js';
+import { loadScreenerBundleMap } from './screenerFundamentalsProvider.js';
 
 const DATA_DIR = path.join(process.cwd(), 'data');
 const STATE_FILE = path.join(DATA_DIR, 'stock_intelligence_state.json');
@@ -370,7 +370,7 @@ export async function restoreStockIntelligenceSnapshotsFromCloud() {
         fs.writeFileSync(path.join(DATA_DIR, item.local.slice(0, -3)), zlib.gunzipSync(outBuf));
       }
       if (item.local === 'screener_fundamentals_bundle.json.gz') {
-        hydrateScreenerCacheFromBundle();
+        loadScreenerBundleMap({ forceReload: true });
       }
       restored++;
     } catch (err) {

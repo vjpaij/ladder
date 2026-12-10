@@ -16,6 +16,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { aggregateWeeklyCloses, simpleMovingAverage } from './technicalIndicators.js';
 import { resolveCanonicalBaseSymbol } from './symbolAliasService.js';
+import { getHistoricalPricesMap } from '../historicalPriceStore.js';
+import { loadScreenerBundleMap } from './screenerFundamentalsProvider.js';
 
 const DATA_DIR = path.join(process.cwd(), 'data');
 const UNIVERSE_FILE = path.join(DATA_DIR, 'nse500_universe.json');
@@ -126,14 +128,27 @@ function isIndianStockSymbol(clean) {
   return true;
 }
 
-function loadNse500Universe() {
+let _nse500Cache = null;
+let _nse500CacheTimestamp = 0;
+const NSE500_CACHE_TTL_MS = 10 * 60 * 1000;
+
+function loadNse500Universe({ historyMap = null, fundamentalsMap = null } = {}) {
+  if (_nse500Cache && !historyMap && !fundamentalsMap && (Date.now() - _nse500CacheTimestamp < NSE500_CACHE_TTL_MS)) {
+    return _nse500Cache;
+  }
+
   const symbols = new Set();
   const hpKeys = new Set();
 
   try {
-    const hpFile = path.join(DATA_DIR, 'historical_prices.json');
-    if (fs.existsSync(hpFile)) {
-      const hp = JSON.parse(fs.readFileSync(hpFile, 'utf8'));
+    let hp = (historyMap && Object.keys(historyMap).length > 0) ? historyMap : getHistoricalPricesMap();
+    if (!hp || Object.keys(hp).length === 0) {
+      const hpFile = path.join(DATA_DIR, 'historical_prices.json');
+      if (fs.existsSync(hpFile)) {
+        hp = JSON.parse(fs.readFileSync(hpFile, 'utf8'));
+      }
+    }
+    if (hp && typeof hp === 'object') {
       for (const k of Object.keys(hp)) {
         const clean = String(k).replace(/\.(NS|BO)$/i, '').toUpperCase().trim();
         hpKeys.add(clean);
@@ -164,30 +179,29 @@ function loadNse500Universe() {
     }
   } catch { /* ignore */ }
 
-  // 3. Include ALL institutional & small/mid-cap multibagger candidates (marketCapCr >= 1000) from screener cache
+  // 3. Include ALL institutional & small/mid-cap multibagger candidates (marketCapCr >= 1000) from screener RAM bundle
   try {
-    const screenerDir = path.join(DATA_DIR, 'screener_cache');
-    if (fs.existsSync(screenerDir)) {
-      const files = fs.readdirSync(screenerDir);
-      for (const file of files) {
-        if (!file.endsWith('.json')) continue;
-        const rawClean = file.replace(/\.json$/, '').toUpperCase().trim();
+    const bundle = (fundamentalsMap && Object.keys(fundamentalsMap).length > 0)
+      ? fundamentalsMap
+      : loadScreenerBundleMap();
+    if (bundle && typeof bundle === 'object') {
+      for (const [rawKey, parsed] of Object.entries(bundle)) {
+        const rawClean = String(rawKey).toUpperCase().trim();
         const clean = resolveCanonicalBaseSymbol(rawClean);
         if (!isIndianStockSymbol(clean)) continue;
         if (hpKeys.size > 0 && !hpKeys.has(clean) && !hpKeys.has(rawClean)) continue;
-        try {
-          const raw = fs.readFileSync(path.join(screenerDir, file), 'utf8');
-          const parsed = JSON.parse(raw);
-          const mcap = Number(parsed?.marketCapCr || parsed?.market_cap_cr || 0);
-          if (mcap >= 1000) {
-            symbols.add(clean);
-          }
-        } catch { /* skip malformed cache file */ }
+        const mcap = Number(parsed?.marketCapCr || parsed?.market_cap_cr || 0);
+        if (mcap >= 1000) {
+          symbols.add(clean);
+        }
       }
     }
   } catch { /* ignore */ }
 
-  return [...symbols];
+  const list = [...symbols];
+  _nse500Cache = list;
+  _nse500CacheTimestamp = Date.now();
+  return list;
 }
 
 /**
@@ -348,7 +362,7 @@ export function applyChartinkFilter(priceSeriesMap, symbol, fundamentals = {}, {
  * @param {Object[]} portfolioHoldings - user's active holdings
  * @returns {Array<{symbol: string, name: string, source: string, inPortfolio: boolean}>}
  */
-export function buildCandidateUniverse(portfolioHoldings = [], chartinkCandidates = [], transactions = [], { asOfDate = new Date().toISOString().slice(0, 10) } = {}) {
+export function buildCandidateUniverse(portfolioHoldings = [], chartinkCandidates = [], transactions = [], { asOfDate = new Date().toISOString().slice(0, 10), historyMap = null, fundamentalsMap = null } = {}) {
   const portfolioSymbols = new Set(
     portfolioHoldings
       .filter(h => h.category_id === 'in_stocks' && Number(h.quantity) > 0 && isIndianStockSymbol(h.symbol))
@@ -362,7 +376,6 @@ export function buildCandidateUniverse(portfolioHoldings = [], chartinkCandidate
   );
 
   // 1. Inspect transactions & exited holdings for any stock sold in the past 90 days
-  // (including the 21st Oct / 23rd Oct 2026 crash session)
   const cutoffMs = Date.parse(`${asOfDate}T00:00:00Z`) - 90 * 86400000;
   const recentlySoldMap = new Map();
 
@@ -371,7 +384,7 @@ export function buildCandidateUniverse(portfolioHoldings = [], chartinkCandidate
     if (['SELL', 'REDEEM', 'REDEMPTION'].includes(type) && tx.symbol) {
       const clean = resolveCanonicalBaseSymbol(tx.symbol);
       const txMs = Date.parse(`${tx.date || ''}T00:00:00Z`);
-      const isRecent = (!isNaN(txMs) && txMs >= cutoffMs) || (tx.date && tx.date >= '2026-10-21');
+      const isRecent = !isNaN(txMs) && txMs >= cutoffMs;
       if (isRecent && isIndianStockSymbol(clean) && !portfolioSymbols.has(clean)) {
         if (!recentlySoldMap.has(clean) || (tx.date && tx.date > (recentlySoldMap.get(clean).lastSoldDate || ''))) {
           recentlySoldMap.set(clean, {
@@ -401,7 +414,7 @@ export function buildCandidateUniverse(portfolioHoldings = [], chartinkCandidate
     }
   }
 
-  const nse500 = loadNse500Universe();
+  const nse500 = loadNse500Universe({ historyMap, fundamentalsMap });
   const watchlist = loadWatchlist().filter(isIndianStockSymbol);
 
   const allSymbols = new Map();
