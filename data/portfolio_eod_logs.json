@@ -161360,17 +161360,17 @@
     "federal": 0,
     "savings": 1852268.87,
     "mutual_funds": 4776046.62,
-    "indian_stocks": 10274082.85,
-    "us_stocks": 1615258.01,
+    "indian_stocks": 10148077.85,
+    "us_stocks": 1615600.91,
     "nps": 558493.19,
     "epf": 4919489,
     "loan": 4365966,
-    "credits": 5318.2,
-    "debt": 4371284.2,
-    "total_assets": 23995638.54,
-    "wealth": 19624354.34,
-    "total_wealth": 19624354.34,
-    "daily_pnl": 85600.98,
-    "pnl_pct": 0.44
+    "credits": 7437.98,
+    "debt": 4373403.98,
+    "total_assets": 23869976.44,
+    "wealth": 19496572.46,
+    "total_wealth": 19496572.46,
+    "daily_pnl": -42180.9,
+    "pnl_pct": -0.22
   }
 ]

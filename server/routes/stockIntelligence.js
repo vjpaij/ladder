@@ -1004,7 +1004,8 @@ router.get('/stock-intelligence/action-plan', authenticateToken, async (req, res
           ...(diskPlan.sells || []).map(x => String(x.symbol || '').replace(/\.(NS|BO)$/i, '').toUpperCase())
         ]);
         const missingHeld = currentHoldings.some(h => h.category_id === 'in_stocks' && Number(h.quantity) > 0 && String(h.status || '').toUpperCase() !== 'REDEEMED' && !covered.has(String(h.symbol || '').replace(/\.(NS|BO)$/i, '').toUpperCase()));
-        if (!missingHeld && defaultCashMatch && defaultModeMatch && maxDailyBuys === undefined && dailyDeploymentCap === undefined) {
+        const configNewerThanDisk = Boolean(userConfig?.updatedAt && diskPlan.generatedAt && userConfig.updatedAt > diskPlan.generatedAt);
+        if (!configNewerThanDisk && !missingHeld && defaultCashMatch && defaultModeMatch && maxDailyBuys === undefined && dailyDeploymentCap === undefined) {
           cachedActionPlan = diskPlan;
           cachedActionPlanKey = cacheKey;
           cachedActionPlanTimestamp = now;

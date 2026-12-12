@@ -1,5 +1,71 @@
 [
   {
+    "id": "log_1797064239664_09hld",
+    "jobType": "STOCK_ANALYSIS_EOD",
+    "jobName": "Daily Stock Analysis Audit (BOOT)",
+    "scheduledTime": "06:30 PM IST",
+    "runTime": "2026-12-12T08:30:39.662Z",
+    "status": "SUCCESS",
+    "durationMs": 1256,
+    "details": "Evaluated 48 active Indian equity holdings. 48 in Stage 2 Compounding, 0 technical trim, 0 on watch. Data integrity: 97.9% (1 anomalies). Recorded 0 state transition(s).",
+    "error": null
+  },
+  {
+    "id": "log_1797063936450_cx7d9",
+    "jobType": "STOCK_ANALYSIS_EOD",
+    "jobName": "Daily Stock Analysis Audit (BOOT)",
+    "scheduledTime": "06:30 PM IST",
+    "runTime": "2026-12-12T08:25:36.448Z",
+    "status": "SUCCESS",
+    "durationMs": 1236,
+    "details": "Evaluated 48 active Indian equity holdings. 48 in Stage 2 Compounding, 0 technical trim, 0 on watch. Data integrity: 97.9% (1 anomalies). Recorded 0 state transition(s).",
+    "error": null
+  },
+  {
+    "id": "log_1797062811895_e52z5",
+    "jobType": "STOCK_ANALYSIS_EOD",
+    "jobName": "Daily Stock Analysis Audit (BOOT)",
+    "scheduledTime": "06:30 PM IST",
+    "runTime": "2026-12-12T08:06:51.891Z",
+    "status": "SUCCESS",
+    "durationMs": 3294,
+    "details": "Evaluated 48 active Indian equity holdings. 48 in Stage 2 Compounding, 0 technical trim, 0 on watch. Data integrity: 97.9% (1 anomalies). Recorded 0 state transition(s).",
+    "error": null
+  },
+  {
+    "id": "log_1797062436815_78q43",
+    "jobType": "STOCK_ANALYSIS_EOD",
+    "jobName": "Daily Stock Analysis Audit (BOOT)",
+    "scheduledTime": "06:30 PM IST",
+    "runTime": "2026-12-12T08:00:36.811Z",
+    "status": "SUCCESS",
+    "durationMs": 3136,
+    "details": "Evaluated 48 active Indian equity holdings. 48 in Stage 2 Compounding, 0 technical trim, 0 on watch. Data integrity: 97.9% (1 anomalies). Recorded 0 state transition(s).",
+    "error": null
+  },
+  {
+    "id": "log_1797061641224_rd4wu",
+    "jobType": "STOCK_ANALYSIS_EOD",
+    "jobName": "Daily Stock Analysis Audit (BOOT)",
+    "scheduledTime": "06:30 PM IST",
+    "runTime": "2026-12-12T07:47:21.221Z",
+    "status": "SUCCESS",
+    "durationMs": 3094,
+    "details": "Evaluated 48 active Indian equity holdings. 48 in Stage 2 Compounding, 0 technical trim, 0 on watch. Data integrity: 97.9% (1 anomalies). Recorded 0 state transition(s).",
+    "error": null
+  },
+  {
+    "id": "log_1797059208974_njnkr",
+    "jobType": "STOCK_ANALYSIS_EOD",
+    "jobName": "Daily Stock Analysis Audit (BOOT)",
+    "scheduledTime": "06:30 PM IST",
+    "runTime": "2026-12-12T07:06:48.972Z",
+    "status": "SUCCESS",
+    "durationMs": 3079,
+    "details": "Evaluated 49 active Indian equity holdings. 48 in Stage 2 Compounding, 0 technical trim, 0 on watch. Data integrity: 95.9% (2 anomalies). Recorded 0 state transition(s).",
+    "error": null
+  },
+  {
     "id": "log_1797058748511_65057",
     "jobType": "STOCK_ANALYSIS_EOD",
     "jobName": "Daily Stock Analysis Audit (BOOT)",
@@ -5431,72 +5497,6 @@
     "status": "SUCCESS",
     "durationMs": 2673,
     "details": "Refreshed live quotes and NAVs across all asset classes (92 holdings updated).",
-    "error": null
-  },
-  {
-    "id": "log_1794315664353_60557",
-    "jobType": "STOCK_ANALYSIS_EOD",
-    "jobName": "Daily Stock Analysis Audit (BOOT)",
-    "scheduledTime": "06:30 PM IST",
-    "runTime": "2026-11-10T13:01:04.348Z",
-    "status": "SUCCESS",
-    "durationMs": 1616,
-    "details": "Evaluated 69 active Indian equity holdings. 58 in Stage 2 Compounding, 6 technical trim, 4 on watch. Data integrity: 97.1% (2 anomalies). Recorded 0 state transition(s).",
-    "error": null
-  },
-  {
-    "id": "log_1794315306652_6byc9",
-    "jobType": "STOCK_ANALYSIS_EOD",
-    "jobName": "Daily Stock Analysis Audit (BOOT)",
-    "scheduledTime": "06:30 PM IST",
-    "runTime": "2026-11-10T12:55:06.647Z",
-    "status": "SUCCESS",
-    "durationMs": 1665,
-    "details": "Evaluated 69 active Indian equity holdings. 58 in Stage 2 Compounding, 6 technical trim, 4 on watch. Data integrity: 97.1% (2 anomalies). Recorded 0 state transition(s).",
-    "error": null
-  },
-  {
-    "id": "log_1794312829865_ldbo0",
-    "jobType": "MANUAL_SYNC",
-    "jobName": "Live Asset Price Refresh",
-    "scheduledTime": "Manual / UI Trigger",
-    "runTime": "2026-11-10T12:13:49.865Z",
-    "status": "SUCCESS",
-    "durationMs": 1189,
-    "details": "Refreshed live quotes and NAVs across all asset classes (92 holdings updated).",
-    "error": null
-  },
-  {
-    "id": "log_1794312602003_qg6j3",
-    "jobType": "LOGIN_SYNC",
-    "jobName": "Webpage Login Asset Auto-Sync",
-    "scheduledTime": "On Webpage Login",
-    "runTime": "2026-11-10T12:10:02.003Z",
-    "status": "SUCCESS",
-    "durationMs": 3629,
-    "details": "Refreshed live quotes and NAVs across all asset classes (92 holdings updated).",
-    "error": null
-  },
-  {
-    "id": "log_1794312601937_acpa5",
-    "jobType": "LOGIN_SYNC",
-    "jobName": "Webpage Login Asset Auto-Sync",
-    "scheduledTime": "On Webpage Login",
-    "runTime": "2026-11-10T12:10:01.937Z",
-    "status": "SUCCESS",
-    "durationMs": 4171,
-    "details": "Refreshed live quotes and NAVs across all asset classes (92 holdings updated).",
-    "error": null
-  },
-  {
-    "id": "log_1794297252010_kqz49",
-    "jobType": "LOGIN_SYNC",
-    "jobName": "Webpage Login Asset Auto-Sync",
-    "scheduledTime": "On Webpage Login",
-    "runTime": "2026-11-10T07:54:12.010Z",
-    "status": "SUCCESS",
-    "durationMs": 3453,
-    "details": "Refreshed live quotes and NAVs across all asset classes (94 holdings updated).",
     "error": null
   }
 ]
