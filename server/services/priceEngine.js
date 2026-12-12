@@ -3,7 +3,7 @@ import axios from 'axios';
 import AdmZip from 'adm-zip';
 import { db, updateCacheRow, getCacheEntry } from '../db.js';
 import { supabase } from '../supabaseClient.js';
-import { storeRate, getPersistedRate, scheduleRetry, registerFetchFunction, recordDailyFxRate } from './fxRateStore.js';
+import { storeRate, getPersistedRate, getHistoricalFxRate, scheduleRetry, registerFetchFunction, recordDailyFxRate } from './fxRateStore.js';
 import { getHistoricalPricesMap } from './historicalPriceStore.js';
 import { resolveCanonicalTicker, getCleanSymbol } from './stockIntelligence/symbolAliasService.js';
 import { invalidateAllPortfolioCaches } from './cacheCoordinator.js';
@@ -75,7 +75,16 @@ export function buildCanonicalLivePriceMap({
     ['NON_TRADING_DAY', 'PRE_MARKET'].includes(npsStatus.status);
 
   const histCache = historicalPricesCache || getHistoricalPricesMap();
-  const effectiveUsFx = fxRate || (getPersistedRate('USD_INR') || 1.0);
+  let effectiveUsFx = fxRate || (getPersistedRate('USD_INR') || 1.0);
+  if (isUsStocksInvariant) {
+    const refUsDate = usStocksStatus?.status === 'PRE_MARKET'
+      ? new Date(Date.parse(`${currentTodayStr}T00:00:00Z`) - 86400000).toISOString().slice(0, 10)
+      : currentTodayStr;
+    const settledUsFx = getHistoricalFxRate(getLastTradingDay(refUsDate, 'US'));
+    if (settledUsFx && settledUsFx > 0) {
+      effectiveUsFx = settledUsFx;
+    }
+  }
 
   const livePriceMap = {};
   holdings.forEach(h => {
@@ -129,6 +138,15 @@ const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 let inFlightFxPromise = null;
 
 export async function fetchFxRate() {
+  const todayIST = getTodayIST();
+  if (!isAnyMarketOpen() && !isTradingDay(todayIST, 'NYSE') && !isTradingDay(todayIST, 'NSE')) {
+    const settledWeekendFx = getHistoricalFxRate(getLastTradingDay(todayIST, 'NYSE'));
+    if (settledWeekendFx && settledWeekendFx > 0) {
+      liveQuoteCache.set('USDINR', { price: settledWeekendFx, updated: new Date().toISOString() });
+      return settledWeekendFx;
+    }
+  }
+
   const cachedQuote = liveQuoteCache.get('USDINR');
   if (cachedQuote && cachedQuote.price > 0 && cachedQuote.updated) {
     const ageMs = Date.now() - new Date(cachedQuote.updated).getTime();
@@ -152,7 +170,7 @@ export async function fetchFxRate() {
 
   inFlightFxPromise = (async () => {
     try {
-      const todayStr = new Date().toISOString().split('T')[0];
+      const todayStr = getTodayIST();
       // Attempt 1: Yahoo Finance (primary) with retry & exponential backoff
       for (let attempt = 1; attempt <= 2; attempt++) {
         try {
@@ -160,7 +178,9 @@ export async function fetchFxRate() {
           if (quote && quote.price > 0) {
             liveQuoteCache.set('USDINR', quote);
             storeRate('USD_INR', quote.price, 'yahoo-finance');
-            recordDailyFxRate(todayStr, quote.price);
+            if (isTradingDay(todayStr, 'NYSE')) {
+              recordDailyFxRate(todayStr, quote.price);
+            }
             return quote.price;
           }
         } catch (err) {
@@ -176,7 +196,9 @@ export async function fetchFxRate() {
           if (res.data && res.data.rates && res.data.rates.INR) {
             const rate = res.data.rates.INR;
             storeRate('USD_INR', rate, 'open-exchange-rates');
-            recordDailyFxRate(todayStr, rate);
+            if (isTradingDay(todayStr, 'NYSE')) {
+              recordDailyFxRate(todayStr, rate);
+            }
             return rate;
           }
         } catch (err) {

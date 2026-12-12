@@ -398,10 +398,10 @@ export default function OverviewView({ summary, holdings, liabilities, onNavigat
               </thead>
               <tbody>
                 {sortedMetrics.map((cat) => {
-                  const catInvested = formatMoney(isUSD ? cat.investedINR / summary.fxRate : cat.investedINR);
-                  const catCurrent = formatMoney(isUSD ? cat.currentINR / summary.fxRate : cat.currentINR);
-                  const catUnrealized = formatMoney(isUSD ? cat.unrealizedINR / summary.fxRate : cat.unrealizedINR);
-                  const catRealized = formatMoney(isUSD ? cat.realizedINR / summary.fxRate : cat.realizedINR);
+                  const catInvested = formatMoney(cat.investedINR);
+                  const catCurrent = formatMoney(cat.currentINR);
+                  const catUnrealized = formatMoney(cat.unrealizedINR);
+                  const catRealized = formatMoney(cat.realizedINR);
 
                   const getRouteForCategory = (catId) => {
                     const map = {
@@ -529,9 +529,7 @@ export default function OverviewView({ summary, holdings, liabilities, onNavigat
                                   <p className="text-slate-300 flex justify-between gap-4">
                                     <span className="text-slate-500">Value:</span>
                                     <span className="font-bold text-emerald-400">
-                                      {isUSD 
-                                        ? '$' + (data.value / summary.fxRate).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-                                        : '₹' + Number(data.value).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                      {formatMoney(data.value)}
                                     </span>
                                   </p>
                                   <p className="text-slate-300 flex justify-between gap-4">

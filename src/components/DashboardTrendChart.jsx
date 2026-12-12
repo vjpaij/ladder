@@ -176,7 +176,7 @@ export default function DashboardTrendChart({
 }) {
   const { formatMoney, fxRate, currency } = useThemeAuth();
   const isUSD = currency === 'USD';
-  const effectiveFxRate = summary?.fxRate || fxRate || 85.0;
+  const effectiveFxRate = Number(summary?.fxRate || fxRate) || 0;
 
   // Selected series state with persistent local storage
   const [selectedSeries, setSelectedSeries] = useState(() => {
@@ -268,6 +268,7 @@ export default function DashboardTrendChart({
   // Format currency value based on user currency mode
   const formatMetricValue = (valINR) => {
     if (isUSD) {
+      if (!effectiveFxRate || effectiveFxRate <= 0) return '$—';
       const valUSD = (valINR || 0) / effectiveFxRate;
       return '$' + Math.abs(valUSD).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     }
@@ -277,6 +278,7 @@ export default function DashboardTrendChart({
   // --- Process and Sample Chart Data Gracefully ---
   const chartData = useMemo(() => {
     if (!eodLogs || eodLogs.length === 0) return [];
+    if (isUSD && (!effectiveFxRate || effectiveFxRate <= 0)) return [];
 
     const step = Math.max(1, Math.floor(eodLogs.length / 100)); // Sample gracefully if >100 points
     const sampled = [];

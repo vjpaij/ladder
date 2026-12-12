@@ -606,6 +606,56 @@ export function loadScreenerBundleMap({ forceReload = false } = {}) {
   return _screenerBundleMap;
 }
 
+/**
+ * Loads cached fundamentals strictly for the requested symbol subset without
+ * pinning the entire 1,500-stock universe bundle in RAM when memory is tight.
+ */
+export function loadCachedFundamentalsForSubset(symbols = []) {
+  const cleanSet = new Set((symbols || []).map(cleanSymbol).filter(Boolean));
+  if (cleanSet.size === 0) return {};
+
+  if (_screenerBundleMap) {
+    const out = {};
+    for (const sym of cleanSet) {
+      if (_screenerBundleMap[sym]) out[sym] = _screenerBundleMap[sym];
+    }
+    return out;
+  }
+
+  const out = {};
+  const missing = [];
+  for (const sym of cleanSet) {
+    const cachePath = path.join(CACHE_DIR, `${sym}.json`);
+    if (fs.existsSync(cachePath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+        if (isFundamentalsUsable(parsed)) {
+          out[sym] = parsed;
+          continue;
+        }
+      } catch { /* fall through to bundle */ }
+    }
+    missing.push(sym);
+  }
+
+  if (missing.length > 0 && fs.existsSync(BUNDLE_FILE)) {
+    try {
+      const parsedBundle = JSON.parse(zlib.gunzipSync(fs.readFileSync(BUNDLE_FILE)).toString('utf8'));
+      if (parsedBundle && typeof parsedBundle === 'object') {
+        for (const sym of missing) {
+          const data = parsedBundle[sym] || parsedBundle[sym.toLowerCase()];
+          if (isFundamentalsUsable(data)) {
+            out[sym] = data;
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[Screener Bundle] Failed subset read:', err.message);
+    }
+  }
+  return out;
+}
+
 export function upsertScreenerBundleEntry(symbol, parsed) {
   if (!symbol || !isFundamentalsUsable(parsed)) return;
   if (_screenerBundleMap) {

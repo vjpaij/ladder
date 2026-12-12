@@ -221,6 +221,11 @@ export function getHistoricalFxRate(dateStr) {
 export function recordDailyFxRate(dateStr, rate) {
   if (!dateStr || typeof rate !== 'number' || rate <= 0 || !isFinite(rate)) return;
   const cleanDate = dateStr.includes('T') ? dateStr.split('T')[0] : dateStr;
+  const parts = cleanDate.split('-').map(Number);
+  if (parts.length === 3 && parts.every(Number.isFinite)) {
+    const dow = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2])).getUTCDay();
+    if (dow === 0 || dow === 6) return;
+  }
   historicalFxCache[cleanDate] = Number(rate.toFixed(2));
   try {
     const dir = path.dirname(HISTORICAL_FX_FILE);

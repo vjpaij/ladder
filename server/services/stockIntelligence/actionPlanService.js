@@ -21,7 +21,7 @@ import { loadHistoricalPricesAsync } from '../historicalPriceStore.js';
 import { buildStockAnalyses, calculateTriggeredStagedSell, resolveCanonicalGttOrder } from './analysisService.js';
 import { validateAndHealStockData } from './dataIntegrityValidator.js';
 import { getTodayIST } from '../marketCalendar.js';
-import { liveQuoteCache, resolveHoldingPrice } from '../priceEngine.js';
+import { buildCanonicalLivePriceMap, liveQuoteCache, resolveHoldingPrice } from '../priceEngine.js';
 import { getIntelligenceConfig, pruneActiveStopLosses } from './repository.js';
 import { resolveEquitySector } from './buyAnalysisService.js';
 import { BUY_ANALYSIS_RULE_VERSION } from '../../routes/buyAnalysis.js';
@@ -325,11 +325,19 @@ export async function computeActionPlanBase({
     String(h.status || '').toUpperCase() !== 'REDEEMED'
   );
 
+  const { livePriceMap } = buildCanonicalLivePriceMap({
+    holdings: activeHoldings,
+    transactions,
+    todayStr: getTodayIST(),
+    historicalPricesCache: history
+  });
+
   const enrichedHoldings = activeHoldings.map(h => {
     const quote = liveQuoteCache.get(h.symbol);
+    const canonicalPrice = Number(livePriceMap?.[h.symbol]);
     return {
       ...h,
-      current_price: resolveHoldingPrice(h, quote),
+      current_price: canonicalPrice > 0 ? canonicalPrice : resolveHoldingPrice(h, quote),
       nse_price: Number(quote?.nse_price) || Number(h.nse_price) || 0,
       bse_price: Number(quote?.bse_price) || Number(h.bse_price) || 0
     };

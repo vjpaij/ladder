@@ -11,6 +11,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "server": "node --watch --watch-path=server server/index.js",
+    "test": "node --test server/services/eodSanitization.test.js server/services/stockIntelligence/stockIntelligence.test.js server/services/stockIntelligence/buyAnalysis.test.js",
     "test:stock-intelligence": "node --test server/services/stockIntelligence/stockIntelligence.test.js",
     "backtest:stock-intelligence": "node scripts/backtest_stock_intelligence.mjs"
   },

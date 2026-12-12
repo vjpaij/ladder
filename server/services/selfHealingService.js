@@ -7,6 +7,8 @@ import { supabase } from '../supabaseClient.js';
 import { getHistoricalFxRate, getHistoricalFxRatesMap, recordDailyFxRate, getPersistedRate } from './fxRateStore.js';
 import { recalculateHoldingState } from './recalculator.js';
 import { triggerEodRebuildIfPastDate } from './eodSync.js';
+import { invalidateAllPortfolioCaches } from './cacheCoordinator.js';
+import { isValidEodDbRow, mapLocalLogToDbPnlRow, sanitizeEodLogRow } from './eodSync.js';
 import { getHistoricalPricesMap, saveHistoricalPricesToFile } from './historicalPriceStore.js';
 import { 
   fetchStockQuote, 
@@ -52,12 +54,13 @@ export async function healMissingHistoricalFxRates() {
       const adjclose = result.indicators?.adjclose?.[0]?.adjclose || [];
 
       timestamps.forEach((t, i) => {
-        const tDate = new Date(t * 1000);
-        const offsetDate = new Date(tDate.getTime() - (tDate.getTimezoneOffset() * 60000));
-        const dStr = offsetDate.toISOString().split('T')[0];
+        const utcDate = new Date(t * 1000);
+        const dow = utcDate.getUTCDay();
+        const dStr = utcDate.toISOString().split('T')[0];
         const val = quote.close[i] !== null && quote.close[i] !== undefined ? quote.close[i] : adjclose[i];
 
-        if (val !== null && val !== undefined && !isNaN(val) && val > 0) {
+        // Store official FX closes strictly for completed Mon–Fri weekday bars <= today
+        if (dow !== 0 && dow !== 6 && dStr <= today && val !== null && val !== undefined && !isNaN(val) && val > 50) {
           if (!existingDates.has(dStr)) {
             recordDailyFxRate(dStr, Number(Number(val).toFixed(2)));
             healedCount.updated++;
@@ -324,7 +327,13 @@ export async function syncRecentNpsEodValuations() {
       const logIdx = logs.findIndex(l => l.date === date);
       if (logIdx < 0) continue;
 
-      const log = logs[logIdx];
+      const rawLog = logs[logIdx];
+      const sanitizedLog = sanitizeEodLogRow(rawLog);
+      // Guard against incomplete or corrupted EOD entries (never overwrite total_assets with NPS alone)
+      if ((sanitizedLog.indian_stocks + sanitizedLog.mutual_funds + sanitizedLog.epf) <= 0 || sanitizedLog.total_assets <= 0) {
+        continue;
+      }
+      const log = Object.assign(rawLog, sanitizedLog);
       const currentNps = Number((log.nps || 0).toFixed(2));
 
       if (Math.abs(currentNps - expectedNps) > 0.005) {
@@ -363,7 +372,9 @@ export async function syncRecentNpsEodValuations() {
     }
 
     if (dirty) {
-      fs.writeFileSync(eodPath, JSON.stringify(logs, null, 2), 'utf8');
+      const tmpEodPath = `${eodPath}.tmp.${process.pid}`;
+      fs.writeFileSync(tmpEodPath, JSON.stringify(logs, null, 2), 'utf8');
+      fs.renameSync(tmpEodPath, eodPath);
 
       try {
         const hist = getHistoricalPricesMap();
@@ -378,31 +389,8 @@ export async function syncRecentNpsEodValuations() {
 
       const rowsToUpsert = logs
         .filter(l => result.updatedDates.includes(l.date) || (result.updatedDates.length > 0 && l.date > result.updatedDates[0]))
-        .map(l => ({
-          log_date: l.date,
-          daily_pnl_inr: l.daily_pnl,
-          pnl_percentage: l.pnl_pct,
-          total_assets_inr: l.total_assets,
-          total_liabilities_inr: l.debt,
-          net_worth_inr: l.wealth,
-          breakdown: {
-            hdfc: l.hdfc,
-            indusind: l.indusind,
-            idfc: l.idfc,
-            rbl: l.rbl,
-            sbi: l.sbi,
-            federal: l.federal,
-            savings: l.savings,
-            mutual_funds: l.mutual_funds,
-            indian_stocks: l.indian_stocks,
-            us_stocks: l.us_stocks,
-            nps: l.nps,
-            epf: l.epf,
-            loan: l.loan,
-            credits: l.credits,
-            debt: l.debt
-          }
-        }));
+        .map((l, idx, arr) => mapLocalLogToDbPnlRow(l, idx > 0 ? arr[idx - 1] : null))
+        .filter(isValidEodDbRow);
 
       if (rowsToUpsert.length > 0) {
         const { error: upsertErr } = await supabase
@@ -416,6 +404,7 @@ export async function syncRecentNpsEodValuations() {
       }
 
       db.invalidateCache('pnl_history');
+      invalidateAllPortfolioCaches({ includeTransactions: false, includeBuyAnalysis: false, includeStockIntelligence: false });
     }
   } catch (err) {
     console.warn('[Self-Healing] NPS EOD valuation sync warning:', err.message);

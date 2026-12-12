@@ -4,7 +4,7 @@ services:
     runtime: node
     plan: free
     buildCommand: npm install
-    startCommand: node server/index.js
+    startCommand: node --max-old-space-size=240 server/index.js
     envVars:
       - key: NODE_ENV
         value: production

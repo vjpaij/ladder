@@ -5,7 +5,7 @@ import { invalidateHoldingsResponseCache } from './holdings.js';
 import axios from 'axios';
 import db from '../db.js';
 import { supabase } from '../supabaseClient.js';
-import { refreshAllHoldingsPrices, refreshActiveHoldingsPrices, fetchNpsHistoricalNav, syncAllMissingNavs, clearProteanCache, fetchProteanNpsNavBatch, isProteanNavStale, formatCleanQuoteDate } from '../services/priceEngine.js';
+import { refreshAllHoldingsPrices, refreshActiveHoldingsPrices, fetchNpsHistoricalNav, syncAllMissingNavs, clearProteanCache, fetchProteanNpsNavBatch, isProteanNavStale, formatCleanQuoteDate, isAnyMarketOpen } from '../services/priceEngine.js';
 import { loadHistoricalPricesAsync } from '../services/historicalPriceStore.js';
 import { runComprehensiveSelfHealing, syncRecentNpsEodValuations, healRecentHistoricalPrices, healLiabilityBalances } from '../services/selfHealingService.js';
 import { getTodayIST, getLastTradingDay } from '../services/marketCalendar.js';
@@ -270,9 +270,9 @@ router.post('/refresh-prices', authenticateToken, async (req, res) => {
           totalUpdated += (Number(deltaResult.pnlPulled) || 0) + (Number(deltaResult.txPulled) || 0) + (Number(deltaResult.holdingsUpdated) || 0) + (Number(deltaResult.liabilitiesUpdated) || 0);
         }
 
-        // 2. Refresh live market prices & NAVs into RAM (Rule 18: persistToDb=false avoids 90+ slow sequential DB PATCHes)
+        // 2. Refresh live market prices & NAVs into RAM (Rule 18: persistToDb=false; only forceAll when markets are open, otherwise fetch strictly stale/missing quotes)
         await loadHistoricalPricesAsync();
-        const result = await refreshActiveHoldingsPrices({ forceAll: true, marketSession: 'ALL', persistToDb: false });
+        const result = await refreshActiveHoldingsPrices({ forceAll: isAnyMarketOpen(), marketSession: 'ALL', persistToDb: false });
         totalUpdated += Number(result?.updatedCount) || 0;
 
         // 3. Fast in-process EOD catch-up for any missed days (safe for both Cloud & Local, ~2s)

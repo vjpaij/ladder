@@ -17,8 +17,17 @@ async function fetchPagedTransactions(filterField, filterValue) {
   try {
     const allTxs = await db.select('transactions');
     if (allTxs && allTxs.length > 0) {
+      const seenIds = new Set();
       const filtered = allTxs
-        .filter(tx => String(tx[filterField]) === String(filterValue))
+        .filter(tx => {
+          if (String(tx[filterField]) !== String(filterValue)) return false;
+          if (tx.id) {
+            const key = String(tx.id);
+            if (seenIds.has(key)) return false;
+            seenIds.add(key);
+          }
+          return true;
+        })
         .sort((a, b) => {
           const dDiff = (a.date || '').localeCompare(b.date || '');
           if (dDiff !== 0) return dDiff;

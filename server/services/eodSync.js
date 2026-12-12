@@ -172,49 +172,26 @@ export async function fastCascadeEodLogs(txDate) {
       }
     }
 
-    // Save updated portfolio_eod_logs.json to disk synchronously
-    fs.writeFileSync(eodPath, JSON.stringify(logs, null, 2), 'utf-8');
+    // Save updated portfolio_eod_logs.json to disk atomically
+    const tmpEod = `${eodPath}.tmp.${process.pid}`;
+    fs.writeFileSync(tmpEod, JSON.stringify(logs, null, 2), 'utf-8');
+    fs.renameSync(tmpEod, eodPath);
     console.log(`[EOD Fast-Sync] Synchronously updated portfolio_eod_logs.json from ${txDate} to ${yesterdayStr}.`);
 
     // Async batch upsert modified rows to Supabase pnl_history without blocking response
     if (updatedLogs.length > 0) {
-      const rowsToUpsert = updatedLogs.map(l => ({
-        log_date: l.date,
-        total_assets_inr: l.total_assets,
-        total_liabilities_inr: l.debt,
-        net_worth_inr: l.wealth,
-        daily_pnl_inr: l.daily_pnl,
-        pnl_percentage: l.pnl_pct,
-        breakdown: {
-          savings: l.savings,
-          mutual_funds: l.mutual_funds,
-          indian_stocks: l.indian_stocks,
-          us_stocks: l.us_stocks,
-          nps: l.nps,
-          epf: l.epf,
-          loan: l.loan,
-          credits: l.credits
-        },
-        hdfc: l.hdfc,
-        indusind: l.indusind,
-        idfc: l.idfc,
-        rbl: l.rbl,
-        sbi: l.sbi,
-        federal: l.federal,
-        savings: l.savings,
-        mutual_funds: l.mutual_funds,
-        indian_stocks: l.indian_stocks,
-        us_stocks: l.us_stocks,
-        nps: l.nps,
-        epf: l.epf,
-        loan: l.loan,
-        credits: l.credits,
-        updated_at: new Date().toISOString()
-      }));
+      const rowsToUpsert = updatedLogs
+        .map((l, idx) => mapLocalLogToDbPnlRow(l, idx > 0 ? updatedLogs[idx - 1] : null))
+        .filter(isValidEodDbRow);
 
-      supabase.from('pnl_history').upsert(rowsToUpsert, { onConflict: 'log_date' })
-        .then(() => console.log(`[EOD Fast-Sync] Upserted ${rowsToUpsert.length} rows to pnl_history.`))
-        .catch(err => console.warn('[EOD Fast-Sync Supabase Warning]:', err.message));
+      if (rowsToUpsert.length > 0) {
+        (supabaseAdmin || supabase).from('pnl_history').upsert(rowsToUpsert, { onConflict: 'log_date' })
+          .then(({ error }) => {
+            if (error) console.warn('[EOD Fast-Sync Supabase Warning]:', error.message);
+            else console.log(`[EOD Fast-Sync] Upserted ${rowsToUpsert.length} rows to pnl_history.`);
+          })
+          .catch(err => console.warn('[EOD Fast-Sync Supabase Warning]:', err.message));
+      }
     }
 
     invalidateAllPortfolioCaches({ includeTransactions: false, includeBuyAnalysis: false, includeStockIntelligence: false });
@@ -255,70 +232,232 @@ export function triggerEodRebuildIfPastDate(txDate) {
 const EOD_LOG_FILE = path.join(process.cwd(), 'data', 'portfolio_eod_logs.json');
 let _deltaReconcilePromise = null;
 let _lastDeltaReconcileTs = 0;
+let _synthInFlightPromise = null;
 
-function mapDbPnlRowToLocalLog(l) {
+function pickNonZeroCategory(topVal, bdVal) {
+  const t = Number(topVal);
+  const b = Number(bdVal);
+  if (Number.isFinite(t) && t > 0) return Number(t.toFixed(2));
+  if (Number.isFinite(b) && b > 0) return Number(b.toFixed(2));
+  if (Number.isFinite(t)) return Number(t.toFixed(2));
+  if (Number.isFinite(b)) return Number(b.toFixed(2));
+  return 0;
+}
+
+/**
+ * Reconciles top-level and breakdown category columns on an EOD / pnl_history row
+ * so partially overwritten breakdowns (or stale total_assets_inr) can never create
+ * phantom multi-crore losses.
+ */
+export function sanitizeEodLogRow(raw = {}, prevRow = null) {
+  if (!raw || typeof raw !== 'object') return raw;
+  const bd = (raw.breakdown && typeof raw.breakdown === 'object') ? raw.breakdown : {};
+  const hdfc = pickNonZeroCategory(raw.hdfc, bd.hdfc);
+  const indusind = pickNonZeroCategory(raw.indusind, bd.indusind);
+  const idfc = pickNonZeroCategory(raw.idfc, bd.idfc);
+  const rbl = pickNonZeroCategory(raw.rbl, bd.rbl);
+  const sbi = pickNonZeroCategory(raw.sbi, bd.sbi);
+  const federal = pickNonZeroCategory(raw.federal, bd.federal);
+  const bankSum = Number((hdfc + indusind + idfc + rbl + sbi + federal).toFixed(2));
+  const rawSavings = pickNonZeroCategory(raw.savings, bd.savings);
+  const savings = (rawSavings <= 0 && bankSum > 0) ? bankSum : rawSavings;
+
+  const mutual_funds = pickNonZeroCategory(raw.mutual_funds, bd.mutual_funds);
+  const indian_stocks = pickNonZeroCategory(raw.indian_stocks, bd.indian_stocks);
+  const us_stocks = pickNonZeroCategory(raw.us_stocks, bd.us_stocks);
+  const nps = pickNonZeroCategory(raw.nps, bd.nps);
+  const epf = pickNonZeroCategory(raw.epf, bd.epf);
+  const loan = pickNonZeroCategory(raw.loan, bd.loan);
+  const credits = pickNonZeroCategory(raw.credits, bd.credits);
+  const rawDebt = Number(raw.total_liabilities_inr ?? raw.liabilities_inr ?? raw.debt ?? bd.debt);
+  const debtSum = Number((loan + credits).toFixed(2));
+  const debt = (Number.isFinite(rawDebt) && rawDebt >= 0 && (debtSum === 0 || Math.abs(rawDebt - debtSum) <= 5))
+    ? Number(rawDebt.toFixed(2))
+    : debtSum;
+
+  const categorySum = Number((savings + mutual_funds + indian_stocks + us_stocks + nps + epf).toFixed(2));
+  const rawAssets = Number(raw.total_assets_inr ?? raw.total_assets ?? 0);
+  const rawWealth = Number(raw.net_worth_inr ?? raw.total_wealth ?? raw.wealth);
+
+  const hasValidCategorySum = categorySum > 0;
+  const assetsRepaired = hasValidCategorySum && (rawAssets <= 0 || Math.abs(rawAssets - categorySum) > 5);
+  const total_assets = assetsRepaired
+    ? categorySum
+    : Number((rawAssets > 0 ? rawAssets : categorySum).toFixed(2));
+
+  const computedWealth = Number((total_assets - debt).toFixed(2));
+  const wealthRepaired = hasValidCategorySum && (!Number.isFinite(rawWealth) || Math.abs(rawWealth - computedWealth) > 5);
+  const wealth = wealthRepaired
+    ? computedWealth
+    : Number((Number.isFinite(rawWealth) ? rawWealth : computedWealth).toFixed(2));
+
+  const rawDailyPnl = Number(raw.daily_pnl ?? raw.daily_pnl_inr ?? 0);
+  const rawAssetDelta = Number(raw.asset_delta ?? raw.asset_delta_inr ?? 0);
+  let daily_pnl = Number.isFinite(rawDailyPnl) ? rawDailyPnl : 0;
+  let pnl_pct = Number(raw.pnl_pct ?? raw.pnl_percentage ?? 0);
+  const prevWealth = prevRow ? Number(prevRow.net_worth_inr ?? prevRow.wealth ?? prevRow.total_wealth) : NaN;
+  const isDailyPnlAbsurd = Math.abs(daily_pnl) > Math.max(total_assets * 0.4, 500000);
+  if (Number.isFinite(prevWealth) && (wealthRepaired || assetsRepaired || isDailyPnlAbsurd)) {
+    const netFlows = wealthRepaired ? 0 : (Number.isFinite(rawAssetDelta) ? rawAssetDelta : 0);
+    daily_pnl = Number((wealth - prevWealth - netFlows).toFixed(2));
+    pnl_pct = prevWealth > 0 ? Number(((daily_pnl / prevWealth) * 100).toFixed(2)) : 0;
+  } else if ((wealthRepaired || assetsRepaired) && isDailyPnlAbsurd) {
+    daily_pnl = 0;
+    pnl_pct = 0;
+  }
+
+  const date = raw.date || raw.log_date;
   return {
-    date: l.log_date,
-    hdfc: Number(l.hdfc ?? l.breakdown?.hdfc ?? 0),
-    indusind: Number(l.indusind ?? l.breakdown?.indusind ?? 0),
-    idfc: Number(l.idfc ?? l.breakdown?.idfc ?? 0),
-    rbl: Number(l.rbl ?? l.breakdown?.rbl ?? 0),
-    sbi: Number(l.sbi ?? l.breakdown?.sbi ?? 0),
-    federal: Number(l.federal ?? l.breakdown?.federal ?? 0),
-    savings: Number(l.savings ?? l.breakdown?.savings ?? 0),
-    mutual_funds: Number(l.mutual_funds ?? l.breakdown?.mutual_funds ?? 0),
-    indian_stocks: Number(l.indian_stocks ?? l.breakdown?.indian_stocks ?? 0),
-    us_stocks: Number(l.us_stocks ?? l.breakdown?.us_stocks ?? 0),
-    nps: Number(l.nps ?? l.breakdown?.nps ?? 0),
-    epf: Number(l.epf ?? l.breakdown?.epf ?? 0),
-    loan: Number(l.loan ?? l.breakdown?.loan ?? 0),
-    credits: Number(l.credits ?? l.breakdown?.credits ?? 0),
-    debt: Number(l.total_liabilities_inr ?? ((Number(l.loan) || 0) + (Number(l.credits) || 0))),
-    total_assets: Number(l.total_assets_inr ?? 0),
-    wealth: Number(l.net_worth_inr ?? 0),
-    total_wealth: Number(l.net_worth_inr ?? 0),
-    daily_pnl: Number(l.daily_pnl_inr ?? 0),
-    pnl_pct: Number(l.pnl_percentage ?? 0),
-    asset_delta: Number(l.asset_delta_inr ?? 0)
+    date,
+    hdfc,
+    indusind,
+    idfc,
+    rbl,
+    sbi,
+    federal,
+    savings,
+    mutual_funds,
+    indian_stocks,
+    us_stocks,
+    nps,
+    epf,
+    loan,
+    credits,
+    debt,
+    total_assets,
+    wealth,
+    total_wealth: wealth,
+    daily_pnl,
+    pnl_pct,
+    asset_delta: Number.isFinite(rawAssetDelta) ? rawAssetDelta : 0
   };
 }
 
-function mapLocalLogToDbPnlRow(l, prev) {
-  const prevAssets = prev ? (Number(prev.total_assets ?? 0) || (Number(prev.wealth ?? 0) + Number(prev.debt ?? 0))) : (l.total_assets ?? 0);
+export function isValidEodDbRow(row) {
+  if (!row || !row.log_date) return false;
+  const bd = row.breakdown || {};
+  const catSum = Number((
+    (Number(bd.savings) || 0) +
+    (Number(bd.mutual_funds) || 0) +
+    (Number(bd.indian_stocks) || 0) +
+    (Number(bd.us_stocks) || 0) +
+    (Number(bd.nps) || 0) +
+    (Number(bd.epf) || 0)
+  ).toFixed(2));
+  const assets = Number(row.total_assets_inr) || 0;
+  if (assets <= 0 || catSum <= 0) return false;
+  if (Math.abs(assets - catSum) > 10) return false;
+  // Guard against accidental single-category wipes (e.g. only NPS populated)
+  if ((Number(bd.indian_stocks) || 0) + (Number(bd.mutual_funds) || 0) + (Number(bd.epf) || 0) <= 0) return false;
+  return true;
+}
+
+export function mapDbPnlRowToLocalLog(l, prevRow = null) {
+  return sanitizeEodLogRow(l, prevRow);
+}
+
+export function mapLocalLogToDbPnlRow(l, prev) {
+  const clean = sanitizeEodLogRow(l);
+  const prevAssets = prev ? (Number(prev.total_assets ?? prev.total_assets_inr ?? 0) || (Number(prev.wealth ?? 0) + Number(prev.debt ?? 0))) : clean.total_assets;
   return {
-    log_date: l.date,
-    total_assets_inr: l.total_assets,
-    total_liabilities_inr: l.debt,
-    net_worth_inr: l.wealth,
-    daily_pnl_inr: l.daily_pnl,
-    pnl_percentage: l.pnl_pct,
-    asset_delta_inr: l.asset_delta ?? Number(((l.total_assets ?? 0) - prevAssets).toFixed(2)),
+    log_date: clean.date,
+    total_assets_inr: clean.total_assets,
+    total_liabilities_inr: clean.debt,
+    net_worth_inr: clean.wealth,
+    daily_pnl_inr: Number((clean.daily_pnl || 0).toFixed(2)),
+    pnl_percentage: Number((clean.pnl_pct || 0).toFixed(2)),
+    asset_delta_inr: Number((l.asset_delta ?? (clean.total_assets - prevAssets)).toFixed(2)),
+    wealth: clean.wealth,
+    debt: clean.debt,
     breakdown: {
-      savings: l.savings,
-      mutual_funds: l.mutual_funds,
-      indian_stocks: l.indian_stocks,
-      us_stocks: l.us_stocks,
-      nps: l.nps,
-      epf: l.epf,
-      loan: l.loan,
-      credits: l.credits
+      savings: clean.savings,
+      mutual_funds: clean.mutual_funds,
+      indian_stocks: clean.indian_stocks,
+      us_stocks: clean.us_stocks,
+      nps: clean.nps,
+      epf: clean.epf,
+      loan: clean.loan,
+      credits: clean.credits
     },
-    hdfc: l.hdfc,
-    indusind: l.indusind,
-    idfc: l.idfc,
-    rbl: l.rbl,
-    sbi: l.sbi,
-    federal: l.federal,
-    savings: l.savings,
-    mutual_funds: l.mutual_funds,
-    indian_stocks: l.indian_stocks,
-    us_stocks: l.us_stocks,
-    nps: l.nps,
-    epf: l.epf,
-    loan: l.loan,
-    credits: l.credits,
-    updated_at: new Date().toISOString()
+    hdfc: clean.hdfc,
+    indusind: clean.indusind,
+    idfc: clean.idfc,
+    rbl: clean.rbl,
+    sbi: clean.sbi,
+    federal: clean.federal,
+    savings: clean.savings,
+    mutual_funds: clean.mutual_funds,
+    indian_stocks: clean.indian_stocks,
+    us_stocks: clean.us_stocks,
+    nps: clean.nps,
+    epf: clean.epf,
+    loan: clean.loan,
+    credits: clean.credits
   };
+}
+
+const MARKET_QTY_CATS = new Set(['in_stocks', 'us_stocks', 'mutual_funds', 'nps']);
+const BUY_LIKE_TYPES = new Set(['BUY', 'SIP', 'DEPOSIT', 'BONUS', 'ALLOTMENT', 'RIGHTS', 'SWITCH_IN', 'REINVEST']);
+const SELL_LIKE_TYPES = new Set(['SELL', 'REDEEM', 'WITHDRAW', 'SWITCH_OUT']);
+const RATIO_CORP_ACTION_TYPES = new Set(['SPLIT', 'REVERSE_SPLIT', 'CONSOLIDATION', 'MERGER', 'DEMERGER']);
+
+/**
+ * Identify market holdings whose incoming cloud `supaHoldingsDelta` quantity drifted
+ * away from their deduplicated transaction ledger (for example, an older instance
+ * double-counting a transaction and writing corrupted quantities back to Supabase).
+ */
+export function findDriftedMarketHoldingIds(deltaHoldings = [], allTxs = [], previousById = new Map()) {
+  if (!Array.isArray(deltaHoldings) || deltaHoldings.length === 0) return [];
+  const txsByHolding = new Map();
+  const seenTxIds = new Set();
+
+  for (const tx of (allTxs || [])) {
+    if (!tx?.holding_id) continue;
+    const tid = tx.id !== undefined && tx.id !== null ? String(tx.id) : '';
+    if (tid && seenTxIds.has(tid)) continue;
+    if (tid) seenTxIds.add(tid);
+    const hid = String(tx.holding_id);
+    if (!txsByHolding.has(hid)) txsByHolding.set(hid, []);
+    txsByHolding.get(hid).push(tx);
+  }
+
+  const drifted = [];
+  for (const row of deltaHoldings) {
+    if (!row?.id || !MARKET_QTY_CATS.has(row.category_id)) continue;
+    const txs = txsByHolding.get(String(row.id)) || [];
+    if (txs.length === 0) continue;
+
+    let buyQty = 0;
+    let sellQty = 0;
+    let hasRatioCorpAction = false;
+    for (const tx of txs) {
+      const tp = String(tx.type || '').toUpperCase();
+      if (RATIO_CORP_ACTION_TYPES.has(tp)) {
+        hasRatioCorpAction = true;
+      } else if (BUY_LIKE_TYPES.has(tp)) {
+        buyQty += Math.abs(Number(tx.quantity) || 0);
+      } else if (SELL_LIKE_TYPES.has(tp)) {
+        sellQty += Math.abs(Number(tx.quantity) || 0);
+      }
+    }
+
+    const rowQty = Number(row.quantity) || 0;
+    if (hasRatioCorpAction) {
+      const prev = previousById.get(String(row.id));
+      if (prev && Math.abs((Number(prev.quantity) || 0) - rowQty) > 0.01) {
+        drifted.push(row.id);
+      }
+      continue;
+    }
+
+    if (buyQty > 0) {
+      const expectedQty = Math.max(0, buyQty - sellQty);
+      if (Math.abs(expectedQty - rowQty) > 0.01) {
+        drifted.push(row.id);
+      }
+    }
+  }
+  return drifted;
 }
 
 /**
@@ -365,33 +504,48 @@ export async function reconcileRecentCloudDelta({ force = false, maxAgeMs = 6000
         if (l?.date && l.date < todayStr && l.date > maxLocalPnlDate) maxLocalPnlDate = l.date;
       }
 
-      if (maxLocalPnlDate < yesterdayStr) {
+      const lookbackStart = new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
+      const queryStart = maxLocalPnlDate < lookbackStart ? maxLocalPnlDate : lookbackStart;
+      if (maxLocalPnlDate < yesterdayStr || queryStart < todayStr) {
         const { data: newerPnl, error: pnlErr } = await client
           .from('pnl_history')
           .select('*')
-          .gt('log_date', maxLocalPnlDate)
+          .gte('log_date', queryStart)
           .lt('log_date', todayStr)
           .order('log_date', { ascending: true });
 
         if (!pnlErr && Array.isArray(newerPnl) && newerPnl.length > 0) {
           const pnlByDate = new Map((cachedPnl || []).map(r => [r.log_date, r]));
-          for (const row of newerPnl) {
-            pnlByDate.set(row.log_date, row);
-          }
-          const mergedPnl = [...pnlByDate.values()].sort((a, b) => (a.log_date || '').localeCompare(b.log_date || ''));
-          if (Array.isArray(cachedPnl)) {
-            cachedPnl.length = 0;
-            cachedPnl.push(...mergedPnl.slice(-365));
-          }
-          if (hasDiskLogsFile) {
-            const diskByDate = new Map(diskLogs.map(l => [l.date, l]));
-            for (const row of newerPnl) {
-              diskByDate.set(row.log_date, mapDbPnlRowToLocalLog(row));
+          const diskByDate = new Map((hasDiskLogsFile ? diskLogs : []).map(l => [l.date, l]));
+          let validPulled = 0;
+
+          for (const rawRow of newerPnl) {
+            const sanitized = mapDbPnlRowToLocalLog(rawRow);
+            const normalizedDb = mapLocalLogToDbPnlRow(sanitized, null);
+            if (!isValidEodDbRow(normalizedDb)) continue;
+            const existingDisk = diskByDate.get(rawRow.log_date);
+            // Only overwrite existing disk log if missing OR the Supabase row has genuinely newer non-zero asset data
+            if (!existingDisk || rawRow.log_date > maxLocalPnlDate) {
+              pnlByDate.set(rawRow.log_date, { ...rawRow, ...normalizedDb });
+              diskByDate.set(rawRow.log_date, sanitized);
+              validPulled++;
             }
-            const sortedDisk = [...diskByDate.values()].sort((a, b) => (a.date || '').localeCompare(b.date || ''));
-            fs.writeFileSync(EOD_LOG_FILE, JSON.stringify(sortedDisk, null, 2), 'utf-8');
           }
-          pnlPulled = newerPnl.length;
+
+          if (validPulled > 0) {
+            const mergedPnl = [...pnlByDate.values()].sort((a, b) => (a.log_date || '').localeCompare(b.log_date || ''));
+            if (Array.isArray(cachedPnl)) {
+              cachedPnl.length = 0;
+              cachedPnl.push(...mergedPnl.slice(-365));
+            }
+            if (hasDiskLogsFile) {
+              const sortedDisk = [...diskByDate.values()].sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+              const tmpDisk = `${EOD_LOG_FILE}.tmp.${process.pid}`;
+              fs.writeFileSync(tmpDisk, JSON.stringify(sortedDisk, null, 2), 'utf-8');
+              fs.renameSync(tmpDisk, EOD_LOG_FILE);
+            }
+            pnlPulled = validPulled;
+          }
         }
       }
 
@@ -432,16 +586,20 @@ export async function reconcileRecentCloudDelta({ force = false, maxAgeMs = 6000
             }
           }
           if (filteredNew.length > 0) {
-            cacheTxs.push(...filteredNew);
-            txPulled = filteredNew.length;
-            const affectedHoldingIds = [...new Set(filteredNew.map(t => t.holding_id).filter(Boolean))];
-            if (affectedHoldingIds.length > 0) {
-              try {
-                const { recalculateHoldingState } = await import('./recalculator.js');
-                for (const hId of affectedHoldingIds) {
-                  await recalculateHoldingState(hId).catch(() => {});
-                }
-              } catch (_) {}
+            const liveIds = new Set(cacheTxs.map(t => String(t.id)));
+            const toPush = filteredNew.filter(r => !liveIds.has(String(r.id)));
+            if (toPush.length > 0) {
+              cacheTxs.push(...toPush);
+              txPulled = toPush.length;
+              const affectedHoldingIds = [...new Set(toPush.map(t => t.holding_id).filter(Boolean))];
+              if (affectedHoldingIds.length > 0) {
+                try {
+                  const { recalculateHoldingState } = await import('./recalculator.js');
+                  for (const hId of affectedHoldingIds) {
+                    await recalculateHoldingState(hId).catch(() => {});
+                  }
+                } catch (_) {}
+              }
             }
           }
         }
@@ -457,8 +615,12 @@ export async function reconcileRecentCloudDelta({ force = false, maxAgeMs = 6000
           supaHoldingsDelta = data || [];
         }
         const byId = new Map(cacheHoldings.map(h => [String(h.id), h]));
+        const previousById = new Map();
         for (const row of supaHoldingsDelta) {
           const existing = byId.get(String(row.id));
+          if (existing && !previousById.has(String(row.id))) {
+            previousById.set(String(row.id), { quantity: existing.quantity });
+          }
           if (existing) {
             Object.assign(existing, row);
           } else {
@@ -481,6 +643,17 @@ export async function reconcileRecentCloudDelta({ force = false, maxAgeMs = 6000
             });
           }
           holdingsUpdated++;
+        }
+
+        const driftedHoldingIds = findDriftedMarketHoldingIds(supaHoldingsDelta, cacheTxs, previousById);
+        if (driftedHoldingIds.length > 0) {
+          try {
+            const { recalculateHoldingState } = await import('./recalculator.js');
+            for (const hId of driftedHoldingIds) {
+              await recalculateHoldingState(hId).catch(() => {});
+            }
+            console.warn(`[Cloud Delta Sync] Detected cloud qty drift on ${driftedHoldingIds.length} holding(s); healed via canonical FIFO.`);
+          } catch (_) {}
         }
       }
 
@@ -575,7 +748,15 @@ async function fetchMfapiRecentNavs(amfiCode, minDate) {
  * Runs safely inside both 512MB Cloud containers and local servers with ~2s latency and ~5MB RAM,
  * eliminating multi-day Calendar flatlines when CI/CD cron or local workstation was offline.
  */
-export async function synthesizeRecentMissedEodLogs({ targetEndDate = getYesterdayIST(), maxDays = 21 } = {}) {
+export async function synthesizeRecentMissedEodLogs(opts = {}) {
+  if (_synthInFlightPromise) return _synthInFlightPromise;
+  _synthInFlightPromise = _runSynthesizeRecentMissedEodLogs(opts).finally(() => {
+    _synthInFlightPromise = null;
+  });
+  return _synthInFlightPromise;
+}
+
+async function _runSynthesizeRecentMissedEodLogs({ targetEndDate = getYesterdayIST(), maxDays = 21 } = {}) {
   const todayStr = getTodayIST();
   const cappedEndDate = targetEndDate >= todayStr ? getYesterdayIST() : targetEndDate;
   if (!cappedEndDate || cappedEndDate < '2000-01-01') return { synthesized: 0 };
@@ -873,7 +1054,15 @@ export async function synthesizeRecentMissedEodLogs({ targetEndDate = getYesterd
   if (createdLogs.length === 0) return { synthesized: 0, latestLogDate: latestLog.date };
 
   // Persist into RAM dbCache, local portfolio_eod_logs.json (if present), and Supabase pnl_history
-  const dbRowsToUpsert = createdLogs.map(({ log, prev }) => mapLocalLogToDbPnlRow(log, prev));
+  const dbRowsToUpsert = createdLogs
+    .map(({ log, prev }) => mapLocalLogToDbPnlRow(log, prev))
+    .filter(isValidEodDbRow);
+
+  if (dbRowsToUpsert.length === 0) {
+    console.warn('[EOD Synthesize] Aborted persisting synthesized rows due to sanity invariant failure.');
+    return { synthesized: 0, latestLogDate: latestLog.date };
+  }
+
   if (Array.isArray(cachedPnl)) {
     const byDate = new Map(cachedPnl.map(r => [r.log_date, r]));
     for (const row of dbRowsToUpsert) byDate.set(row.log_date, row);
@@ -885,9 +1074,11 @@ export async function synthesizeRecentMissedEodLogs({ targetEndDate = getYesterd
   if (hasDiskFile) {
     try {
       const byDate = new Map(diskLogs.map(l => [l.date, l]));
-      for (const { log } of createdLogs) byDate.set(log.date, log);
+      for (const { log } of createdLogs) byDate.set(log.date, sanitizeEodLogRow(log));
       const sortedDisk = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
-      fs.writeFileSync(EOD_LOG_FILE, JSON.stringify(sortedDisk, null, 2), 'utf-8');
+      const tmpDisk = `${EOD_LOG_FILE}.tmp.${process.pid}`;
+      fs.writeFileSync(tmpDisk, JSON.stringify(sortedDisk, null, 2), 'utf-8');
+      fs.renameSync(tmpDisk, EOD_LOG_FILE);
     } catch (_) {}
   }
 
@@ -925,6 +1116,7 @@ export async function checkAndTriggerMissedEodRebuild(options = {}) {
   await reconcileRecentCloudDelta({ force: !!options.force }).catch(() => {});
 
   const resolveLatestLogDate = async () => {
+    const todayIST = getTodayIST();
     let latest = null;
     if (fs.existsSync(EOD_LOG_FILE)) {
       try {
@@ -932,7 +1124,7 @@ export async function checkAndTriggerMissedEodRebuild(options = {}) {
         if (Array.isArray(logs) && logs.length > 0) {
           latest = logs.reduce((acc, log) => {
             const d = String(log?.date || '');
-            return d && d < getTodayIST() && (!acc || d > acc) ? d : acc;
+            return d && d < todayIST && (!acc || d > acc) ? d : acc;
           }, null);
         }
       } catch (err) {
@@ -944,7 +1136,7 @@ export async function checkAndTriggerMissedEodRebuild(options = {}) {
       if (Array.isArray(rows) && rows.length > 0) {
         for (const r of rows) {
           const d = String(r?.log_date || '');
-          if (d && d < getTodayIST() && (!latest || d > latest)) {
+          if (d && d < todayIST && (!latest || d > latest)) {
             latest = d;
           }
         }

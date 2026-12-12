@@ -10,7 +10,7 @@ import { getHistoricalPricesMap } from '../services/historicalPriceStore.js';
 import { calculateXirr, calculateAbsoluteReturn } from '../services/xirrCalculator.js';
 import { computeHoldingValueINR, computePortfolioValuation } from '../services/portfolioCalculator.js';
 import { getTodayIST, getYesterdayIST, getLastTradingDay, isAnyMarketOpen, isIndianMarketOpen, isUsMarketOpen, isTradingDay, getAssetSessionStatus } from '../services/marketCalendar.js';
-import { checkAndTriggerMissedEodRebuild } from '../services/eodSync.js';
+import { checkAndTriggerMissedEodRebuild, sanitizeEodLogRow } from '../services/eodSync.js';
 import { authenticateToken } from '../middleware/auth.js';
 import { computeCanonicalPortfolioSnapshot } from '../services/canonicalPortfolioEngine.js';
 import { registerCacheInvalidator } from '../services/cacheCoordinator.js';
@@ -432,7 +432,7 @@ export async function computeSummaryPayload(options = {}) {
       const eodLogs = _getCalendarEodLogs();
       const pastDiskLogs = (eodLogs || [])
         .filter(l => l.date && l.date < todayStr)
-        .map(l => ({ ...l }));
+        .map(l => sanitizeEodLogRow(l));
 
       const pnlHistory = await db.select('pnl_history').catch(() => []);
       const pastDbLogs = (pnlHistory || [])
@@ -441,28 +441,7 @@ export async function computeSummaryPayload(options = {}) {
           const iso = (parts.length === 3 && parts[0].length === 2 && parts[2].length === 4)
             ? `${parts[2]}-${parts[1]}-${parts[0]}`
             : l.log_date;
-          return {
-            date: iso,
-            total_wealth: l.net_worth_inr,
-            wealth: l.net_worth_inr,
-            total_assets: l.total_assets_inr,
-            debt: l.total_liabilities_inr,
-            ...(l.breakdown || {}),
-            hdfc: l.hdfc,
-            indusind: l.indusind,
-            idfc: l.idfc,
-            rbl: l.rbl,
-            sbi: l.sbi,
-            federal: l.federal,
-            savings: l.savings,
-            mutual_funds: l.mutual_funds,
-            indian_stocks: l.indian_stocks,
-            us_stocks: l.us_stocks,
-            nps: l.nps,
-            epf: l.epf,
-            loan: l.loan,
-            credits: l.credits
-          };
+          return sanitizeEodLogRow({ ...l, log_date: iso, date: iso });
         })
         .filter(l => l.date && l.date < todayStr);
 
@@ -485,29 +464,8 @@ export async function computeSummaryPayload(options = {}) {
             .order('log_date', { ascending: false })
             .limit(1);
           if (Array.isArray(newerSupaEod) && newerSupaEod.length > 0) {
-            const row = newerSupaEod[0];
-            mergedByDate.set(row.log_date, {
-              date: row.log_date,
-              total_wealth: row.net_worth_inr,
-              wealth: row.net_worth_inr,
-              total_assets: row.total_assets_inr,
-              debt: row.total_liabilities_inr,
-              ...(row.breakdown || {}),
-              hdfc: row.hdfc,
-              indusind: row.indusind,
-              idfc: row.idfc,
-              rbl: row.rbl,
-              sbi: row.sbi,
-              federal: row.federal,
-              savings: row.savings,
-              mutual_funds: row.mutual_funds,
-              indian_stocks: row.indian_stocks,
-              us_stocks: row.us_stocks,
-              nps: row.nps,
-              epf: row.epf,
-              loan: row.loan,
-              credits: row.credits
-            });
+            const cleanSupa = sanitizeEodLogRow(newerSupaEod[0]);
+            mergedByDate.set(cleanSupa.date, cleanSupa);
             sortedPast = [...mergedByDate.values()].sort((a, b) => b.date.localeCompare(a.date));
           }
         } catch (_) {}

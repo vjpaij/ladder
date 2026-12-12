@@ -12,6 +12,144 @@ const __dirname = path.dirname(__filename);
 
 const HISTORICAL_PRICES_FILE = path.join(__dirname, '../../data/historical_prices.json');
 
+/**
+ * Stream-parses `historical_prices.json` one top-level `"SYMBOL": { ... }` entry at a time
+ * and compacts unheld universe symbols immediately before moving to the next entry.
+ * Avoids `JSON.parse()` on the full 24 MB dictionary allocating ~350 MB of temporary V8 objects
+ * simultaneously under 512 MB cloud containers (e.g. Render).
+ */
+export async function parseCompactedHistoricalPricesStream(filePath, keepFull = new Set(), cutoffDate = '') {
+  const result = {};
+  const stream = fs.createReadStream(filePath, { encoding: 'utf-8', highWaterMark: 64 * 1024 });
+
+  let state = 'SEEK_ROOT_OPEN';
+  let keyParts = [];
+  let valParts = [];
+  let currentKey = '';
+  let inStr = false;
+  let escaped = false;
+  let valDepth = 0;
+
+  const commitEntry = (sym, rawObjText) => {
+    const series = JSON.parse(rawObjText);
+    if (!series || typeof series !== 'object') return;
+    const isProtected =
+      sym.startsWith('^') ||
+      /^(SM|POP)\d+/i.test(sym) ||
+      /^\d{5,7}$/.test(sym) ||
+      keepFull.has(sym);
+    if (isProtected) {
+      result[sym] = series;
+      return;
+    }
+    const keys = Object.keys(series);
+    if (keys.length <= 320 || !cutoffDate) {
+      result[sym] = series;
+      return;
+    }
+    const trimmed = {};
+    for (const d of keys) {
+      if (d >= cutoffDate) trimmed[d] = series[d];
+    }
+    result[sym] = trimmed;
+  };
+
+  for await (const chunk of stream) {
+    let sliceStart = 0;
+    const len = chunk.length;
+
+    for (let i = 0; i < len; i++) {
+      const ch = chunk[i];
+
+      if (state === 'SEEK_ROOT_OPEN') {
+        if (ch === '{') state = 'SEEK_KEY_OR_END';
+        continue;
+      }
+
+      if (state === 'SEEK_KEY_OR_END') {
+        if (ch === '}') {
+          state = 'DONE';
+          break;
+        }
+        if (ch === '"') {
+          keyParts = [];
+          sliceStart = i;
+          escaped = false;
+          state = 'IN_KEY';
+        }
+        continue;
+      }
+
+      if (state === 'IN_KEY') {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          keyParts.push(chunk.slice(sliceStart, i + 1));
+          currentKey = JSON.parse(keyParts.join(''));
+          keyParts = [];
+          state = 'SEEK_COLON';
+        }
+        continue;
+      }
+
+      if (state === 'SEEK_COLON') {
+        if (ch === ':') state = 'SEEK_VAL_START';
+        continue;
+      }
+
+      if (state === 'SEEK_VAL_START') {
+        if (ch === '{') {
+          valParts = [];
+          sliceStart = i;
+          valDepth = 1;
+          inStr = false;
+          escaped = false;
+          state = 'IN_VAL';
+        } else if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r') {
+          throw new Error(`Unexpected top-level JSON value token '${ch}' for key ${currentKey}`);
+        }
+        continue;
+      }
+
+      if (state === 'IN_VAL') {
+        if (inStr) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === '\\') {
+            escaped = true;
+          } else if (ch === '"') {
+            inStr = false;
+          }
+        } else if (ch === '"') {
+          inStr = true;
+        } else if (ch === '{') {
+          valDepth++;
+        } else if (ch === '}') {
+          valDepth--;
+          if (valDepth === 0) {
+            valParts.push(chunk.slice(sliceStart, i + 1));
+            commitEntry(currentKey, valParts.join(''));
+            valParts = [];
+            currentKey = '';
+            state = 'SEEK_KEY_OR_END';
+          }
+        }
+      }
+    }
+
+    if (state === 'IN_KEY') {
+      keyParts.push(chunk.slice(sliceStart));
+    } else if (state === 'IN_VAL') {
+      valParts.push(chunk.slice(sliceStart));
+    }
+    if (state === 'DONE') break;
+  }
+
+  return result;
+}
+
 let historicalPricesCache = {};
 let isLoaded = false;
 let loadPromise = null;
@@ -26,20 +164,26 @@ let lastLoadedMtime = 0;
  * Automatically detects if the disk file has been updated via file mtime and reloads.
  */
 export async function loadHistoricalPricesAsync(forceReload = false) {
-  try {
-    if (fs.existsSync(HISTORICAL_PRICES_FILE)) {
-      const stats = await fs.promises.stat(HISTORICAL_PRICES_FILE);
-      // Only reload from disk if another process modified the file significantly later than our last load/save
-      if (stats.mtimeMs > (lastLoadedMtime + 1000) && !isSaving) {
-        forceReload = true;
-      }
-    }
-  } catch (_) {}
-
-  if (isLoaded && !forceReload) return historicalPricesCache;
   if (loadPromise && !forceReload) return loadPromise;
 
-  loadPromise = (async () => {
+  if (isLoaded && !forceReload) {
+    try {
+      if (fs.existsSync(HISTORICAL_PRICES_FILE)) {
+        const stats = fs.statSync(HISTORICAL_PRICES_FILE);
+        if (stats.mtimeMs > (lastLoadedMtime + 1000) && !isSaving) {
+          forceReload = true;
+        } else {
+          return historicalPricesCache;
+        }
+      } else {
+        return historicalPricesCache;
+      }
+    } catch (_) {
+      return historicalPricesCache;
+    }
+  }
+
+  const currentPromise = (async () => {
     try {
       // Remove orphaned atomic temp files left behind by interrupted writes (> 5 minutes old)
       try {
@@ -60,11 +204,39 @@ export async function loadHistoricalPricesAsync(forceReload = false) {
 
       if (fs.existsSync(HISTORICAL_PRICES_FILE)) {
         const stats = await fs.promises.stat(HISTORICAL_PRICES_FILE);
-        const raw = await fs.promises.readFile(HISTORICAL_PRICES_FILE, 'utf-8');
-        historicalPricesCache = JSON.parse(raw);
+        let parsed;
+
+        if (process.env.RENDER) {
+          // 512 MB Cloud Container Protection (e.g. Render Free Tier):
+          // Stream-parse and compact non-portfolio universe entries immediately so V8 never
+          // materializes all ~3M nested JSON entries (~350 MB spike) during cold load.
+          const keepFull = new Set();
+          try {
+            const ovFile = path.join(path.dirname(HISTORICAL_PRICES_FILE), 'stock_intelligence_overview.json');
+            if (fs.existsSync(ovFile)) {
+              const ov = JSON.parse(fs.readFileSync(ovFile, 'utf-8'));
+              for (const a of [...(ov.analyses || []), ...(ov.usAnalyses || [])]) {
+                if (a?.symbol) {
+                  const clean = String(a.symbol).replace(/\.(NS|BO)$/i, '').toUpperCase();
+                  keepFull.add(a.symbol);
+                  keepFull.add(clean);
+                  keepFull.add(`${clean}.NS`);
+                  keepFull.add(`${clean}.BO`);
+                }
+              }
+            }
+          } catch (_) {}
+          const cutoffDate = new Date(Date.now() - 400 * 86400000).toISOString().slice(0, 10);
+          parsed = await parseCompactedHistoricalPricesStream(HISTORICAL_PRICES_FILE, keepFull, cutoffDate);
+        } else {
+          const raw = await fs.promises.readFile(HISTORICAL_PRICES_FILE, 'utf-8');
+          parsed = JSON.parse(raw);
+        }
+
+        historicalPricesCache = parsed;
         lastLoadedMtime = stats.mtimeMs;
         isLoaded = true;
-        console.log(`[Historical Pricing] Async-loaded cache for ${Object.keys(historicalPricesCache).length} assets.`);
+        console.log(`[Historical Pricing] Async-loaded cache for ${Object.keys(historicalPricesCache).length} assets${process.env.RENDER ? ' (stream-compacted)' : ''}.`);
       } else {
         historicalPricesCache = {};
         lastLoadedMtime = 0;
@@ -75,12 +247,13 @@ export async function loadHistoricalPricesAsync(forceReload = false) {
       historicalPricesCache = {};
       isLoaded = true;
     } finally {
-      loadPromise = null;
+      if (loadPromise === currentPromise) loadPromise = null;
     }
     return historicalPricesCache;
   })();
 
-  return loadPromise;
+  loadPromise = currentPromise;
+  return currentPromise;
 }
 
 /**

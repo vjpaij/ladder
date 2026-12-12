@@ -1,6 +1,7 @@
 import express from 'express';
 import { fetchFxRate } from '../services/priceEngine.js';
 import { getHistoricalFxRate, getHistoricalFxRatesMap, getPersistedRate } from '../services/fxRateStore.js';
+import { getTodayIST, getLastTradingDay } from '../services/marketCalendar.js';
 
 const router = express.Router();
 
@@ -38,12 +39,19 @@ router.get('/fx-history', async (req, res) => {
   try {
     const { timeframe = '1Y', startDate, endDate } = req.query;
     const liveRate = await fetchFxRate();
-    const today = new Date().toISOString().split('T')[0];
+    const today = getTodayIST();
+    const lastFxTradingDay = getLastTradingDay(today, 'NYSE');
 
-    // Merge cached historical rates with today's live rate
+    // Merge cached historical weekday closes (excluding weekend placeholder bars > lastFxTradingDay)
     const historicalMap = getHistoricalFxRatesMap();
-    const fxMap = { ...historicalMap };
-    fxMap[today] = Number(liveRate.toFixed(4));
+    const fxMap = {};
+    for (const [d, r] of Object.entries(historicalMap)) {
+      const dow = new Date(`${d}T00:00:00Z`).getUTCDay();
+      if (dow !== 0 && dow !== 6 && Number(r) > 0) {
+        fxMap[d] = Number(r);
+      }
+    }
+    fxMap[lastFxTradingDay] = fxMap[lastFxTradingDay] || Number(liveRate.toFixed(4));
 
     const sortedDates = Object.keys(fxMap).sort();
     if (sortedDates.length === 0) {
@@ -117,6 +125,7 @@ router.get('/fx-history', async (req, res) => {
       }
       if (rate < low) {
         low = rate;
+        lowDate = date;
       }
       sumRate += rate;
 

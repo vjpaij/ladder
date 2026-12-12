@@ -264,10 +264,16 @@ app.get('/api/internal/full-snapshot', authenticateToken, (req, res) => {
 app.listen(PORT, '0.0.0.0', async () => {
   console.log(`[Ladder Server] Running on http://localhost:${PORT}`);
 
-  // 1. Pre-warm database cache on boot first to eliminate cold starts and protect egress
+  // 1. Pre-warm database cache, pull bounded recent Supabase delta, load compacted price history & warm summary before first request
   try {
     await warmCache();
+    await Promise.race([
+      reconcileRecentCloudDelta({ force: true }).catch(() => {}),
+      new Promise(resolve => setTimeout(resolve, 3500))
+    ]);
     await healLiabilityBalances();
+    const { loadHistoricalPricesAsync } = await import('./services/historicalPriceStore.js');
+    await loadHistoricalPricesAsync().catch(() => {});
     await warmSummaryCache();
   } catch (err) {
     console.warn('[WarmCache Error]:', err.message);
@@ -435,11 +441,13 @@ app.listen(PORT, '0.0.0.0', async () => {
       console.log(`[PriceEngine] Primed liveQuoteCache with ${primedCount} holdings from local cache on boot (0 egress).`);
     }
 
-    // Instant warm of stock intelligence & buy analysis snapshots from disk (< 100ms non-blocking)
-    await Promise.all([
-      warmStockIntelligenceCache(),
-      warmBuyAnalysisCache()
-    ]);
+    // Warm intelligence caches eagerly only in local dev; cloud containers lazy-load them on demand (<120ms) to keep idle RSS low
+    if (!process.env.RENDER) {
+      await Promise.all([
+        warmStockIntelligenceCache(),
+        warmBuyAnalysisCache()
+      ]);
+    }
 
     // Deferred background sync for authoritative NAVs and active market quotes (15s delay, local dev only)
     // Guarantees cloud containers accept logins, pings, and dashboard queries with 0ms startup lag
@@ -806,10 +814,10 @@ app.listen(PORT, '0.0.0.0', async () => {
         if (res.restored > 0) {
           invalidateStockIntelligenceCache();
           invalidateBuyCache();
-          await Promise.all([
-            warmStockIntelligenceCache(),
-            warmBuyAnalysisCache()
-          ]);
+          await warmStockIntelligenceCache();
+          if (!process.env.RENDER) {
+            await warmBuyAnalysisCache();
+          }
         }
       } catch (_) {}
     }, 10000);

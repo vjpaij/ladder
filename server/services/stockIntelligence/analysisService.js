@@ -4,7 +4,12 @@ import { analyzeTechnicalTrend, normalizePriceSeries, observedReturn } from './t
 import { STOCK_EXIT_RULE_VERSION } from './backtestEngine.js';
 import { fetchCompanyFundamentals } from './screenerFundamentalsProvider.js';
 import { calculateXirr } from '../xirrCalculator.js';
+import { getPersistedRate } from '../fxRateStore.js';
 import { normalizeSector, resolveEquitySector } from './buyAnalysisService.js';
+
+function resolveUsFxRate(holding) {
+  return Number(holding?.fx_rate) || Number(getPersistedRate('USD_INR')) || 92.75;
+}
 
 function cleanSym(symbol) {
   return String(symbol || '').trim().toUpperCase().replace(/\.(NS|BO)$/i, '');
@@ -32,7 +37,7 @@ export function calculateOpenLots(holding, transactions = []) {
     const quantity = Number(tx.quantity) || 0;
     const price = Number(tx.price) || 0;
     const charges = Number(tx.charges) || 0;
-    const fx = Number(tx.fx_rate) || (holding.currency === 'USD' ? (Number(holding.fx_rate) || 94.96) : 1.0);
+    const fx = Number(tx.fx_rate) || (holding.currency === 'USD' ? resolveUsFxRate(holding) : 1.0);
     if (['BUY', 'INVESTMENT', 'INVESTMENT (SIP)', 'DEMERGER', 'MERGER', 'SWAP', 'RIGHTS', 'ALLOTMENT'].includes(type) && quantity > 0) {
       lots.push({ quantity, remaining: quantity, price, charges, fx, date: tx.date });
     } else if (['BONUS', 'SPLIT'].includes(type) && quantity > 0) {
@@ -57,7 +62,7 @@ export function openCostBasisINR(holding, transactions = [], { inrConversion = f
     .slice().sort((a, b) => (a.date || '').localeCompare(b.date || ''));
   if (!rows.length) {
     const rawCost = (Number(holding.quantity) || 0) * (Number(holding.avg_buy_price) || 0);
-    return inrConversion && holding.currency === 'USD' ? rawCost * (Number(holding.fx_rate) || 94.96) : rawCost;
+    return inrConversion && holding.currency === 'USD' ? rawCost * resolveUsFxRate(holding) : rawCost;
   }
   const openLots = calculateOpenLots(holding, transactions);
   return openLots.reduce((sum, lot) => {
@@ -487,7 +492,7 @@ export function buildStockAnalyses(holdings, historicalPriceMap, { today, backte
       entryPrice,
       listingDate: meta?.listing_date || holding.listing_date
     });
-    const currentValueINR = isUs ? (Number(holding.current_value_inr) || (nativeCurrentValue * (Number(holding.fx_rate) || 94.96))) : nativeCurrentValue;
+    const currentValueINR = isUs ? (Number(holding.current_value_inr) || (nativeCurrentValue * resolveUsFxRate(holding))) : nativeCurrentValue;
     const investedValueINR = isUs ? (Number(holding.invested_amount_inr) || openCostBasisINR(holding, hTxs, { inrConversion: true })) : nativeInvestedValue;
 
     // Compute Holding-Level Cashflows for XIRR (in holding's native currency)

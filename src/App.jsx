@@ -196,7 +196,7 @@ function AuthenticatedApp() {
     }
   }, [toast]);
 
-  const fetchDashboardData = async (isSilent = false, forceRefresh = false) => {
+  const fetchDashboardData = async (isSilent = false, forceRefresh = false, retryCount = 0) => {
     try {
       const qs = forceRefresh ? '?forceRefresh=true' : '';
       const [sumRes, holdRes, liabRes] = await Promise.all([
@@ -223,6 +223,12 @@ function AuthenticatedApp() {
       if (sumRes.data.fxRate) setFxRate(sumRes.data.fxRate);
       window.dispatchEvent(new CustomEvent('ladder-data-updated'));
     } catch (err) {
+      const status = err.response?.status;
+      // Retry transient Render wake-up / gateway 502/503/504 responses automatically
+      if (retryCount < 3 && (!status || status === 502 || status === 503 || status === 504)) {
+        await new Promise(resolve => setTimeout(resolve, 1500 * (retryCount + 1)));
+        return fetchDashboardData(isSilent, forceRefresh, retryCount + 1);
+      }
       if (!isSilent) {
         console.error('[App] Failed to fetch dashboard data:', err);
         const responseData = err.response?.data;
@@ -251,7 +257,7 @@ function AuthenticatedApp() {
         // Poll until background login sync finishes (delta pull + live prices + EOD catch-up)
         let updatedCount = 0;
         let missedEodRebuilt = false;
-        for (let attempt = 0; attempt < 20; attempt++) {
+        for (let attempt = 0; attempt < 24; attempt++) {
           await new Promise(resolve => setTimeout(resolve, 1200));
           try {
             const st = await axios.get('/api/refresh-prices/status');
@@ -262,7 +268,8 @@ function AuthenticatedApp() {
             break;
           }
         }
-        if (updatedCount > 0 || missedEodRebuilt) {
+        // Always refresh dashboard once background login sync settles so any boot delta / quote update is visible immediately
+        if (updatedCount > 0 || missedEodRebuilt || trigger === 'LOGIN') {
           await fetchDashboardData(true, false);
         }
       } else {

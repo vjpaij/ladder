@@ -17,10 +17,10 @@ import {
   saveBulkActiveStopLosses,
   saveIntelligenceConfig
 } from '../services/stockIntelligence/repository.js';
-import { fetchCompanyFundamentals, preloadAllHeldFundamentals, loadScreenerBundleMap } from '../services/stockIntelligence/screenerFundamentalsProvider.js';
+import { fetchCompanyFundamentals, preloadAllHeldFundamentals, loadScreenerBundleMap, loadCachedFundamentalsForSubset } from '../services/stockIntelligence/screenerFundamentalsProvider.js';
 import { loadAllCachedUsFundamentals } from '../services/stockIntelligence/usFundamentalsProvider.js';
 import { logSyncEvent } from '../services/syncLogService.js';
-import { liveQuoteCache, resolveHoldingPrice, refreshActiveHoldingsPrices } from '../services/priceEngine.js';
+import { liveQuoteCache, resolveHoldingPrice, refreshActiveHoldingsPrices, buildCanonicalLivePriceMap } from '../services/priceEngine.js';
 import { validateAndHealStockData } from '../services/stockIntelligence/dataIntegrityValidator.js';
 import { generateActionPlan, invalidateActionPlanBaseCache, buildActionPlanCsv } from '../services/stockIntelligence/actionPlanService.js';
 import { runBuyAnalysisEngine, invalidateBuyCache } from './buyAnalysis.js';
@@ -170,16 +170,10 @@ function getBacktest(priceMap, symbols) {
  * Loads all cached fundamentals from data/screener_cache/ into an in-memory map
  */
 function loadAllCachedFundamentals(symbols = []) {
-  const bundle = loadScreenerBundleMap();
-  if (!symbols || symbols.length === 0) return { ...bundle };
-  const result = {};
-  for (const sym of symbols) {
-    const clean = String(sym).replace(/\.(NS|BO)$/i, '').toUpperCase();
-    if (bundle[clean]) {
-      result[clean] = bundle[clean];
-    }
+  if (symbols && symbols.length > 0) {
+    return loadCachedFundamentalsForSubset(symbols);
   }
-  return result;
+  return { ...loadScreenerBundleMap() };
 }
 
 /**
@@ -193,6 +187,55 @@ function loadDailyCandlesCache() {
     } catch (_) {}
   }
   return {};
+}
+
+function enrichEquityHoldingsWithCanonicalPrices(holdings = [], history = {}, transactions = []) {
+  const { livePriceMap, effectiveUsFx } = buildCanonicalLivePriceMap({
+    holdings,
+    transactions,
+    todayStr: getTodayIST(),
+    historicalPricesCache: history
+  });
+  return holdings.map(h => {
+    const isUs = h.category_id === 'us_stocks';
+    const isIndian = h.category_id === 'in_stocks';
+    if (!isIndian && !isUs) return h;
+
+    const quote = liveQuoteCache?.get(h.symbol);
+    const canonical = Number(livePriceMap?.[h.symbol]);
+    const resolved = Number.isFinite(canonical) && canonical > 0 ? canonical : resolveHoldingPrice(h, quote);
+    const clean = String(h.symbol).replace(/\.(NS|BO)$/i, '');
+    const series = history[h.symbol] || history[clean] || history[`${clean}.NS`] || {};
+    const dates = Object.keys(series).sort();
+    const latestClose = dates.length > 0 ? series[dates[dates.length - 1]] : 0;
+    const currentPrice = resolved > 0 ? resolved : (latestClose > 0 ? latestClose : Number(h.current_price) || 0);
+    const nsePrice = (quote && quote.nse_price > 0) ? Number(quote.nse_price) : (Number(h.nse_price) || 0);
+    const bsePrice = (quote && quote.bse_price > 0) ? Number(quote.bse_price) : (Number(h.bse_price) || 0);
+    return {
+      ...h,
+      current_price: currentPrice,
+      nse_price: nsePrice,
+      bse_price: bsePrice,
+      ...(isUs ? {
+        fx_rate: effectiveUsFx,
+        current_value_inr: (Number(h.quantity) || 0) * currentPrice * effectiveUsFx
+      } : {})
+    };
+  });
+}
+
+function hasCompleteOverviewCoverage(snapshot, holdings = []) {
+  if (!snapshot || !Array.isArray(snapshot.analyses) || snapshot.analyses.length === 0) return false;
+  const inSet = new Set(snapshot.analyses.map(a => String(a.symbol || '').replace(/\.(NS|BO)$/i, '').toUpperCase()));
+  const usSet = new Set((snapshot.usAnalyses || []).map(a => String(a.symbol || '').toUpperCase()));
+  for (const h of holdings) {
+    const qty = Number(h.quantity) || 0;
+    if (qty <= 0 || String(h.status || '').toUpperCase() === 'REDEEMED') continue;
+    const sym = String(h.symbol || '').replace(/\.(NS|BO)$/i, '').toUpperCase();
+    if (h.category_id === 'in_stocks' && !inSet.has(sym)) return false;
+    if (h.category_id === 'us_stocks' && !usSet.has(sym)) return false;
+  }
+  return true;
 }
 
 /**
@@ -209,37 +252,24 @@ export async function runDailyStockAnalysisAudit({ userId = '1', trigger = 'SCHE
       loadHistoricalPricesAsync()
     ]);
 
-    const active = holdings.filter(item => item.category_id === 'in_stocks' && Number(item.quantity) > 0);
+    const active = holdings.filter(item => item.category_id === 'in_stocks' && Number(item.quantity) > 0 && String(item.status || '').toUpperCase() !== 'REDEEMED');
     const symbols = [...new Set(active.map(item => item.symbol).filter(Boolean))];
+    const activeUs = holdings.filter(item => item.category_id === 'us_stocks' && Number(item.quantity) > 0 && String(item.status || '').toUpperCase() !== 'REDEEMED');
+    const usSymbols = [...new Set(activeUs.map(item => item.symbol).filter(Boolean))];
 
-    // Enrich holdings with live quotes or verified recent closes
-    const enrichedHoldings = holdings.map(h => {
-      if (h.category_id !== 'in_stocks') return h;
-      const quote = liveQuoteCache?.get(h.symbol);
-      const resolved = resolveHoldingPrice(h, quote);
-      const clean = String(h.symbol).replace(/\.(NS|BO)$/i, '');
-      const series = history[h.symbol] || history[clean] || history[`${clean}.NS`] || {};
-      const dates = Object.keys(series).sort();
-      const latestClose = dates.length > 0 ? series[dates[dates.length - 1]] : 0;
-      const currentPrice = resolved > 0 ? resolved : (latestClose > 0 ? latestClose : Number(h.current_price) || 0);
-      const nsePrice = (quote && quote.nse_price > 0) ? Number(quote.nse_price) : (Number(h.nse_price) || 0);
-      const bsePrice = (quote && quote.bse_price > 0) ? Number(quote.bse_price) : (Number(h.bse_price) || 0);
-      return {
-        ...h,
-        current_price: currentPrice,
-        nse_price: nsePrice,
-        bse_price: bsePrice
-      };
-    });
+    // Enrich holdings with canonical settled/live prices across Indian & US equities
+    const enrichedHoldings = enrichEquityHoldingsWithCanonicalPrices(holdings, history, transactions);
 
     // Run automated data integrity & anti-hallucination validation suite
     const { healedPriceMap, auditReport } = validateAndHealStockData(enrichedHoldings, history, transactions);
 
     const backtest = getBacktest(healedPriceMap, symbols);
+    const usBacktest = { version: backtest.version, activeEquities: usSymbols.length };
     const config = getIntelligenceConfig(userId);
 
     // Load available cached fundamentals
-    let fundamentalsMap = loadAllCachedFundamentals(symbols);
+    const fundamentalsMap = loadAllCachedFundamentals(symbols);
+    const usFundamentalsMap = loadAllCachedUsFundamentals(usSymbols);
     const candleCache = loadDailyCandlesCache();
 
     // Evaluate analyses on validated data
@@ -251,12 +281,25 @@ export async function runDailyStockAnalysisAudit({ userId = '1', trigger = 'SCHE
       dividends,
       metadata,
       fundamentalsMap,
+      categoryId: 'in_stocks',
+      candleCache
+    });
+    const usAnalyses = buildStockAnalyses(enrichedHoldings, healedPriceMap, {
+      today: getTodayIST(),
+      backtest: usBacktest,
+      config,
+      transactions,
+      dividends,
+      metadata,
+      fundamentalsMap: usFundamentalsMap,
+      categoryId: 'us_stocks',
       candleCache
     });
 
     // Record any state changes into persistent history
-    const transitions = recordStateTransitions(userId, analyses);
+    const transitions = recordStateTransitions(userId, [...analyses, ...usAnalyses]);
     const summary = buildPortfolioSummary(analyses);
+    const usSummary = buildPortfolioSummary(usAnalyses);
 
     // Keep overview & action plan disk snapshots synchronized on every EOD/boot audit
     try {
@@ -264,9 +307,11 @@ export async function runDailyStockAnalysisAudit({ userId = '1', trigger = 'SCHE
         generatedAt: new Date().toISOString(),
         ruleVersion: backtest.version,
         summary,
+        usSummary,
         config,
         backtest,
         analyses,
+        usAnalyses,
         dataIntegrity: auditReport,
         executionSchedule: {
           scheduledDailyTime: '06:30 PM IST (Post-Market Close)',
@@ -327,7 +372,7 @@ export async function runDailyStockAnalysisAudit({ userId = '1', trigger = 'SCHE
   }
 }
 
-function reconcileAnalysisList(list = [], holdingMap = new Map()) {
+function reconcileAnalysisList(list = [], holdingMap = new Map(), livePriceMap = {}, effectiveUsFx = 0) {
   return list
     .filter(a => {
       const sym = String(a.symbol || '').replace(/\.(NS|BO)$/i, '').toUpperCase();
@@ -337,7 +382,8 @@ function reconcileAnalysisList(list = [], holdingMap = new Map()) {
       const sym = String(a.symbol || '').replace(/\.(NS|BO)$/i, '').toUpperCase();
       const h = holdingMap.get(sym);
       const quote = liveQuoteCache?.get(h.symbol);
-      const curPrice = resolveHoldingPrice(h, quote) || a.currentPrice || Number(h.current_price) || 0;
+      const canonical = Number(livePriceMap?.[h.symbol]);
+      const curPrice = (Number.isFinite(canonical) && canonical > 0 ? canonical : resolveHoldingPrice(h, quote)) || a.currentPrice || Number(h.current_price) || 0;
       const qty = Number(h.quantity) || 0;
       const avgBuy = Number(h.avg_buy_price) || a.avgBuyPrice || 0;
       const invested = qty * avgBuy;
@@ -402,6 +448,10 @@ function reconcileAnalysisList(list = [], holdingMap = new Map()) {
         }
       }
 
+      const isUs = h.category_id === 'us_stocks';
+      const fx = isUs ? (Number(effectiveUsFx) || Number(h.fx_rate) || 1) : 1;
+      const curValInr = isUs ? (curVal * fx) : curVal;
+
       return {
         ...a,
         holdingId: h.id,
@@ -410,6 +460,7 @@ function reconcileAnalysisList(list = [], holdingMap = new Map()) {
         currentPrice: curPrice,
         investedValue: Math.round(invested * 100) / 100,
         currentValue: Math.round(curVal * 100) / 100,
+        ...(isUs ? { currentValueINR: Math.round(curValInr * 100) / 100 } : {}),
         unrealizedPnL: Math.round(unpnl * 100) / 100,
         pnlPct: Math.round(pnlPct * 100) / 100,
         stopFloorBreached,
@@ -426,8 +477,17 @@ function reconcileAnalysisList(list = [], holdingMap = new Map()) {
 async function reconcileOverviewWithLiveHoldings(overview) {
   if (!overview) return overview;
   try {
-    const currentHoldings = await db.select('holdings');
+    const [currentHoldings, transactions] = await Promise.all([
+      db.select('holdings'),
+      db.select('transactions')
+    ]);
     if (!Array.isArray(currentHoldings) || currentHoldings.length === 0) return overview;
+
+    const { livePriceMap, effectiveUsFx } = buildCanonicalLivePriceMap({
+      holdings: currentHoldings,
+      transactions,
+      todayStr: getTodayIST()
+    });
 
     const inMap = new Map();
     const usMap = new Map();
@@ -445,8 +505,8 @@ async function reconcileOverviewWithLiveHoldings(overview) {
       }
     }
 
-    const reconciledAnalyses = reconcileAnalysisList(overview.analyses || [], inMap);
-    const reconciledUsAnalyses = reconcileAnalysisList(overview.usAnalyses || [], usMap);
+    const reconciledAnalyses = reconcileAnalysisList(overview.analyses || [], inMap, livePriceMap, effectiveUsFx);
+    const reconciledUsAnalyses = reconcileAnalysisList(overview.usAnalyses || [], usMap, livePriceMap, effectiveUsFx);
 
     return {
       ...overview,
@@ -469,6 +529,12 @@ async function reconcileActionPlanWithLiveHoldings(plan) {
       db.select('transactions')
     ]);
     if (!Array.isArray(currentHoldings) || currentHoldings.length === 0) return plan;
+
+    const { livePriceMap } = buildCanonicalLivePriceMap({
+      holdings: currentHoldings,
+      transactions,
+      todayStr: getTodayIST()
+    });
 
     const holdingMap = new Map();
     for (const h of currentHoldings) {
@@ -494,7 +560,8 @@ async function reconcileActionPlanWithLiveHoldings(plan) {
       }
 
       const quote = liveQuoteCache?.get(h.symbol);
-      const cmp = resolveHoldingPrice(h, quote) || s.cmp || Number(h.current_price) || 0;
+      const canonical = Number(livePriceMap?.[h.symbol]);
+      const cmp = (Number.isFinite(canonical) && canonical > 0 ? canonical : resolveHoldingPrice(h, quote)) || s.cmp || Number(h.current_price) || 0;
 
       // Real-time market price verification:
       // If a sell was suggested due to a stop floor / trailing stop breach,
@@ -532,7 +599,8 @@ async function reconcileActionPlanWithLiveHoldings(plan) {
       const qty = Number(h.quantity) || 0;
       if (String(h.status || '').toUpperCase() === 'REDEEMED' || qty <= 0) return acc;
       const quote = liveQuoteCache?.get(h.symbol);
-      const cmp = resolveHoldingPrice(h, quote) || sl.cmp || Number(h.current_price) || 0;
+      const canonical = Number(livePriceMap?.[h.symbol]);
+      const cmp = (Number.isFinite(canonical) && canonical > 0 ? canonical : resolveHoldingPrice(h, quote)) || sl.cmp || Number(h.current_price) || 0;
       const avg = Number(h.avg_buy_price) || sl.avgBuyPrice || cmp;
       const targetSlPrice = Number(sl.targetSlPrice) || 0;
       const isProfitLockTier = String(sl.tier || '').startsWith('PROFIT_LOCK');
@@ -658,7 +726,17 @@ async function reconcileActionPlanWithLiveHoldings(plan) {
 
 export async function computeStockOverview(userId, { forceRefresh = false, includeBacktest = false } = {}) {
   const now = Date.now();
-  if (!forceRefresh && cachedOverview && cachedOverviewKey === userId && (now - cachedOverviewTimestamp < OVERVIEW_TTL_MS)) {
+  const currentHoldings = !forceRefresh ? await db.select('holdings').catch(() => []) : [];
+  if (!forceRefresh && !cachedOverview && !includeBacktest) {
+    const diskSnapshot = loadOverviewSnapshotFromDisk();
+    if (hasCompleteOverviewCoverage(diskSnapshot, currentHoldings)) {
+      cachedOverview = diskSnapshot;
+      cachedOverviewKey = userId;
+      cachedOverviewTimestamp = now;
+    }
+  }
+
+  if (!forceRefresh && cachedOverview && cachedOverviewKey === userId && (now - cachedOverviewTimestamp < OVERVIEW_TTL_MS) && hasCompleteOverviewCoverage(cachedOverview, currentHoldings)) {
     return await reconcileOverviewWithLiveHoldings(cachedOverview);
   }
 
@@ -707,28 +785,8 @@ async function _executeComputeStockOverview(userId, { includeBacktest = false } 
   const fundamentalsMap = loadAllCachedFundamentals(symbols);
   const usFundamentalsMap = loadAllCachedUsFundamentals(usSymbols);
 
-  // Enrich holdings with live quotes or verified recent closes
-  const enrichedHoldings = holdings.map(h => {
-    const isUs = h.category_id === 'us_stocks';
-    const isIndian = h.category_id === 'in_stocks';
-    if (!isIndian && !isUs) return h;
-
-    const quote = liveQuoteCache?.get(h.symbol);
-    const resolved = resolveHoldingPrice(h, quote);
-    const clean = String(h.symbol).replace(/\.(NS|BO)$/i, '');
-    const series = history[h.symbol] || history[clean] || history[`${clean}.NS`] || {};
-    const dates = Object.keys(series).sort();
-    const latestClose = dates.length > 0 ? series[dates[dates.length - 1]] : 0;
-    const currentPrice = resolved > 0 ? resolved : (latestClose > 0 ? latestClose : Number(h.current_price) || 0);
-    const nsePrice = (quote && quote.nse_price > 0) ? Number(quote.nse_price) : (Number(h.nse_price) || 0);
-    const bsePrice = (quote && quote.bse_price > 0) ? Number(quote.bse_price) : (Number(h.bse_price) || 0);
-    return {
-      ...h,
-      current_price: currentPrice,
-      nse_price: nsePrice,
-      bse_price: bsePrice
-    };
-  });
+  // Enrich holdings with canonical settled/live prices
+  const enrichedHoldings = enrichEquityHoldingsWithCanonicalPrices(holdings, history, transactions);
 
   // Run automated data integrity & anti-hallucination validation suite
   const { healedPriceMap, auditReport } = validateAndHealStockData(enrichedHoldings, history, transactions);
@@ -935,6 +993,25 @@ router.get('/stock-intelligence/action-plan', authenticateToken, async (req, res
     const now = Date.now();
 
     // 1. Fast in-memory cache hit (< 1ms) with live holding & quote reconciliation (guarded against stale date)
+    if (!forceRefresh && !cachedActionPlan) {
+      const diskPlan = loadActionPlanSnapshotFromDisk();
+      if (diskPlan && diskPlan.summary && diskPlan.today === todayIST) {
+        const defaultCashMatch = Number(externalCash ?? 0) === Number(diskPlan.summary.externalCashBudget ?? 0);
+        const defaultModeMatch = !recyclingMode || recyclingMode === (diskPlan.recyclingMode || userConfig.recyclingMode);
+        const currentHoldings = await db.select('holdings').catch(() => []);
+        const covered = new Set([
+          ...(diskPlan.stopLossActions || []).map(x => String(x.symbol || '').replace(/\.(NS|BO)$/i, '').toUpperCase()),
+          ...(diskPlan.sells || []).map(x => String(x.symbol || '').replace(/\.(NS|BO)$/i, '').toUpperCase())
+        ]);
+        const missingHeld = currentHoldings.some(h => h.category_id === 'in_stocks' && Number(h.quantity) > 0 && String(h.status || '').toUpperCase() !== 'REDEEMED' && !covered.has(String(h.symbol || '').replace(/\.(NS|BO)$/i, '').toUpperCase()));
+        if (!missingHeld && defaultCashMatch && defaultModeMatch && maxDailyBuys === undefined && dailyDeploymentCap === undefined) {
+          cachedActionPlan = diskPlan;
+          cachedActionPlanKey = cacheKey;
+          cachedActionPlanTimestamp = now;
+        }
+      }
+    }
+
     if (!forceRefresh && cachedActionPlan && cachedActionPlanKey === cacheKey && cachedActionPlan.today === todayIST && (now - cachedActionPlanTimestamp < ACTION_PLAN_TTL_MS)) {
       return res.json(await reconcileActionPlanWithLiveHoldings(cachedActionPlan));
     }

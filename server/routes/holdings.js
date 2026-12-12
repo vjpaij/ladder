@@ -199,7 +199,7 @@ router.delete('/holdings/:id', authenticateToken, async (req, res) => {
 router.get('/holding/:holdingId/detail', authenticateToken, async (req, res) => {
   try {
     const { holdingId } = req.params;
-    const today = new Date().toISOString().split('T')[0];
+    const today = getTodayIST();
     const fxRate = await fetchFxRate();
 
     const holdings = await db.select('holdings');
@@ -643,7 +643,24 @@ router.get('/holding/:holdingId/detail', authenticateToken, async (req, res) => 
       ? (dynamicCostBasisUSD / dynamicOpenShares)
       : (Number(holding.avg_buy_price) || 0);
 
-    const currentPriceUSD = resolveHoldingPrice(holding, liveQuote);
+    const { livePriceMap: canonicalHoldingPriceMap, isInStocksInvariant, isMfInvariant, isNpsInvariant } = buildCanonicalLivePriceMap({
+      holdings: [holding],
+      transactions: txs,
+      liabilities: [],
+      todayStr: today,
+      fxRate
+    });
+    const usStocksSession = getAssetSessionStatus('us_stocks', today);
+    const hasUsTxToday = isUSStock && txs.some(t => t.date === today);
+    const isUsInvariant = isUSStock && !hasUsTxToday && ['NON_TRADING_DAY', 'PRE_MARKET'].includes(usStocksSession.status);
+    const isHoldingInvariant = isUsInvariant ||
+      (isInStocksInvariant && holding.category_id === 'in_stocks') ||
+      (isMfInvariant && holding.category_id === 'mutual_funds') ||
+      (isNpsInvariant && holding.category_id === 'nps');
+
+    const currentPriceUSD = (canonicalHoldingPriceMap && canonicalHoldingPriceMap[holding.symbol] !== undefined)
+      ? canonicalHoldingPriceMap[holding.symbol]
+      : resolveHoldingPrice(holding, liveQuote);
 
     const currentValueUSD = currentQty * currentPriceUSD;
     const costBasisUSD = dynamicCostBasisUSD > 0 ? dynamicCostBasisUSD : (currentQty * avgBuyPriceUSD);
@@ -1095,11 +1112,11 @@ router.get('/holding/:holdingId/detail', authenticateToken, async (req, res) => 
     }
 
     const activeTimelineData = isUSStock ? timelineUSD : timelineINR;
-    let quotePrice = resolveHoldingPrice(holding, liveQuote);
-    let prevClose = (liveQuote && liveQuote.previousClose) ? Number(liveQuote.previousClose) : quotePrice;
-    let dayHigh = (liveQuote && liveQuote.high) ? Number(liveQuote.high) : quotePrice;
-    let dayLow = (liveQuote && liveQuote.low) ? Number(liveQuote.low) : quotePrice;
-    let openPrice = (liveQuote && liveQuote.open) ? Number(liveQuote.open) : quotePrice;
+    let quotePrice = currentPriceUSD;
+    let prevClose = isHoldingInvariant ? quotePrice : ((liveQuote && liveQuote.previousClose) ? Number(liveQuote.previousClose) : quotePrice);
+    let dayHigh = isHoldingInvariant ? quotePrice : ((liveQuote && liveQuote.high) ? Number(liveQuote.high) : quotePrice);
+    let dayLow = isHoldingInvariant ? quotePrice : ((liveQuote && liveQuote.low) ? Number(liveQuote.low) : quotePrice);
+    let openPrice = isHoldingInvariant ? quotePrice : ((liveQuote && liveQuote.open) ? Number(liveQuote.open) : quotePrice);
     let fiftyTwoWeekHigh = (liveQuote && liveQuote.fiftyTwoWeekHigh) ? Number(liveQuote.fiftyTwoWeekHigh) : (Number(holding.fifty_two_week_high) || quotePrice * 1.2);
     let fiftyTwoWeekLow = (liveQuote && liveQuote.fiftyTwoWeekLow) ? Number(liveQuote.fiftyTwoWeekLow) : (Number(holding.fifty_two_week_low) || quotePrice * 0.8);
     let quoteDateStr = liveQuote?.quoteDate || null;
@@ -1107,7 +1124,7 @@ router.get('/holding/:holdingId/detail', authenticateToken, async (req, res) => 
     const cleanSym = (holding.symbol || '').replace(/\.(NS|BO)$/i, '');
     const hist = historicalPricesCache[holding.symbol] || historicalPricesCache[cleanSym] || historicalPricesCache[`${cleanSym}.NS`] || {};
     const histDates = Object.keys(hist).sort();
-    if (!liveQuote || !liveQuote.previousClose) {
+    if (!isHoldingInvariant && (!liveQuote || !liveQuote.previousClose)) {
       if (liveQuote && liveQuote.dayChange !== undefined && liveQuote.dayChange !== null && Number.isFinite(Number(liveQuote.dayChange))) {
         prevClose = quotePrice - Number(liveQuote.dayChange);
       } else if (holding.day_change !== undefined && holding.day_change !== null && Number.isFinite(Number(holding.day_change))) {
@@ -1131,7 +1148,7 @@ router.get('/holding/:holdingId/detail', authenticateToken, async (req, res) => 
       }
     }
 
-    if ((!liveQuote || !liveQuote.price) && (holding.category_id === 'in_stocks' || holding.category_id === 'us_stocks')) {
+    if (!isHoldingInvariant && (!liveQuote || !liveQuote.price) && (holding.category_id === 'in_stocks' || holding.category_id === 'us_stocks')) {
       try {
         let liveQ = null;
         if (holding.category_id === 'in_stocks') {

@@ -1,7 +1,7 @@
 {
   "USD_INR": {
-    "rate": 92.657,
-    "updatedAt": "2026-12-10T18:42:40.791Z",
-    "source": "yahoo-finance"
+    "rate": 92.75,
+    "updatedAt": "2026-12-11T21:00:00.000Z",
+    "source": "historical-fx-close"
   }
 }

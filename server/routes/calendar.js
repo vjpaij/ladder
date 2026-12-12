@@ -7,7 +7,7 @@ import { supabase } from '../supabaseClient.js';
 import { fetchFxRate, liveQuoteCache, resolveHoldingPrice, buildCanonicalLivePriceMap, formatCleanQuoteDate } from '../services/priceEngine.js';
 import { computePortfolioValuation } from '../services/portfolioCalculator.js';
 import { getHolidaysForYear, isTradingDay, getLastTradingDay, getNextTradingDay, getTodayIST, getYesterdayIST, isAnyMarketOpen, isIndianMarketOpen, isUsMarketOpen, getAssetSessionStatus, isAssetTradingDay, getSpecialTradingSession } from '../services/marketCalendar.js';
-import { checkAndTriggerMissedEodRebuild } from '../services/eodSync.js';
+import { checkAndTriggerMissedEodRebuild, sanitizeEodLogRow } from '../services/eodSync.js';
 import { authenticateToken } from '../middleware/auth.js';
 import { registerCacheInvalidator } from '../services/cacheCoordinator.js';
 
@@ -142,38 +142,20 @@ router.get('/daily-pnl', authenticateToken, async (req, res) => {
         }
       }
     }
-    const dbLogsByDate = new Map((dbLogs || []).map(l => [l.log_date, {
-      date: l.log_date,
-      total_assets: l.total_assets_inr,
-      debt: l.total_liabilities_inr,
-      wealth: l.net_worth_inr,
-      total_wealth: l.net_worth_inr,
-      daily_pnl: l.daily_pnl_inr,
-      pnl_pct: l.pnl_percentage,
-      ...(l.breakdown || {}),
-      hdfc: l.hdfc,
-      indusind: l.indusind,
-      idfc: l.idfc,
-      rbl: l.rbl,
-      sbi: l.sbi,
-      federal: l.federal,
-      savings: l.savings,
-      mutual_funds: l.mutual_funds,
-      indian_stocks: l.indian_stocks,
-      us_stocks: l.us_stocks,
-      nps: l.nps,
-      epf: l.epf,
-      loan: l.loan,
-      credits: l.credits
-    }]));
+    const dbLogsByDate = new Map((dbLogs || []).map(l => {
+      const clean = sanitizeEodLogRow(l);
+      return [clean.date, clean];
+    }));
 
-    // Merge Supabase rows that are not in local file (avoid duplicating local data)
-    const localDates = new Set(eodLogs.map(l => l.date));
-    // Create a working copy to avoid mutating the cached array
-    eodLogs = [
-      ...eodLogs,
-      ...[...dbLogsByDate.values()].filter(l => !localDates.has(l.date))
-    ];
+    // Merge sanitized local & Supabase logs safely (prefer local file, fill gaps or repair corrupt totals from Supabase)
+    const localByDate = new Map(eodLogs.map(l => [l.date, sanitizeEodLogRow(l)]));
+    for (const [dt, dbRow] of dbLogsByDate.entries()) {
+      const localRow = localByDate.get(dt);
+      if (!localRow || ((localRow.indian_stocks + localRow.mutual_funds + localRow.epf) <= 0 && (dbRow.indian_stocks + dbRow.mutual_funds + dbRow.epf) > 0)) {
+        localByDate.set(dt, dbRow);
+      }
+    }
+    eodLogs = [...localByDate.values()].sort((a, b) => (a.date || '').localeCompare(b.date || ''));
 
     // ── 3. Today Valuation (from 60-second TTL cache) ─────────────────────────
     const todayStr = getTodayIST();

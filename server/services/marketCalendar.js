@@ -389,11 +389,43 @@ function getCachedYearHolidays(year) {
 // 6. Universal Exported Market Calendar APIs
 // ---------------------------------------------------------------------------
 
+// Cache module-level Intl.DateTimeFormat instances to prevent allocating
+// thousands of native C++ libicu timezone structures in hot loops.
+const IST_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' });
+const NY_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' });
+const IST_HM_FORMATTER = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Kolkata',
+  hour: 'numeric',
+  minute: 'numeric',
+  hour12: false
+});
+const NY_HM_FORMATTER = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'America/New_York',
+  hour: 'numeric',
+  minute: 'numeric',
+  hour12: false
+});
+const UTC_WEEKDAY_FORMATTER = new Intl.DateTimeFormat('en-GB', {
+  weekday: 'long',
+  timeZone: 'UTC'
+});
+
+function getMinutesInZone(formatter, date) {
+  const parts = formatter.formatToParts(date);
+  let hour = 0;
+  let minute = 0;
+  for (const p of parts) {
+    if (p.type === 'hour') hour = parseInt(p.value || '0', 10);
+    else if (p.type === 'minute') minute = parseInt(p.value || '0', 10);
+  }
+  return hour * 60 + minute;
+}
+
 /**
  * Returns today's date in IST as YYYY-MM-DD string.
  */
 export function getTodayIST() {
-  return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  return IST_DATE_FORMATTER.format(new Date());
 }
 
 /**
@@ -506,7 +538,7 @@ export function getLastTradingDay(dateISO, market = 'NSE') {
   for (let i = 1; i <= 15; i++) {
     const d = new Date(cur + 'T00:00:00+05:30');
     d.setDate(d.getDate() - i);
-    const prev = d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    const prev = IST_DATE_FORMATTER.format(d);
     if (isTradingDay(prev, market)) return prev;
   }
   console.warn(`[marketCalendar] Warning: No trading day found within 15-day lookback for ${cur} (${market}). Returning original date.`);
@@ -527,7 +559,7 @@ export function getNextTradingDay(dateISO, market = 'NSE') {
   for (let i = (isTradingDay(cur, market) ? 0 : 1); i <= 15; i++) {
     const d = new Date(cur + 'T00:00:00+05:30');
     d.setDate(d.getDate() + i);
-    const next = d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    const next = IST_DATE_FORMATTER.format(d);
     if (isTradingDay(next, market)) return next;
   }
   console.warn(`[marketCalendar] Warning: No trading day found within 15-day lookahead for ${cur} (${market}). Returning original date.`);
@@ -558,7 +590,7 @@ export function getHolidaysForYear(year, market = 'ALL') {
 
   return list.map(h => {
     const d = new Date(h.date + 'T00:00:00Z');
-    const dayOfWeek = d.toLocaleDateString('en-GB', { weekday: 'long', timeZone: 'UTC' });
+    const dayOfWeek = UTC_WEEKDAY_FORMATTER.format(d);
     return { ...h, dayOfWeek };
   });
 }
@@ -573,17 +605,7 @@ export function getHolidaysForYear(year, market = 'ALL') {
 export function isIndianMarketOpen() {
   const now = new Date();
   const todayIST = getTodayIST();
-
-  const istFormatter = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Kolkata',
-    hour: 'numeric',
-    minute: 'numeric',
-    hour12: false
-  });
-  const parts = istFormatter.formatToParts(now);
-  const hour = parseInt(parts.find(p => p.type === 'hour')?.value || '0', 10);
-  const minute = parseInt(parts.find(p => p.type === 'minute')?.value || '0', 10);
-  const totalMinutes = hour * 60 + minute;
+  const totalMinutes = getMinutesInZone(IST_HM_FORMATTER, now);
 
   // 1. Check if today has a special trading session (Muhurat trading or Saturday DR session)
   const specialSession = getSpecialTradingSession(todayIST, 'NSE');
@@ -607,19 +629,10 @@ export function isIndianMarketOpen() {
  */
 export function isUsMarketOpen() {
   const now = new Date();
-  const usDate = now.toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+  const usDate = NY_DATE_FORMATTER.format(now);
   if (!isTradingDay(usDate, 'NYSE')) return false;
 
-  const nyFormatter = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'America/New_York',
-    hour: 'numeric',
-    minute: 'numeric',
-    hour12: false
-  });
-  const parts = nyFormatter.formatToParts(now);
-  const hour = parseInt(parts.find(p => p.type === 'hour')?.value || '0', 10);
-  const minute = parseInt(parts.find(p => p.type === 'minute')?.value || '0', 10);
-  const totalMinutes = hour * 60 + minute;
+  const totalMinutes = getMinutesInZone(NY_HM_FORMATTER, now);
 
   return totalMinutes >= 570 && totalMinutes <= 960; // 09:30 to 16:00 ET
 }
@@ -656,7 +669,7 @@ export function isAnyMarketOpen() {
 export function getAssetSessionStatus(categoryId, dateISO = getTodayIST()) {
   const isToday = (dateISO === getTodayIST());
   const now = new Date();
-  const nyDate = now.toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+  const nyDate = NY_DATE_FORMATTER.format(now);
 
   // 1. For US stocks, resolve session status relative to New York calendar & trading hours
   // After Indian midnight (e.g. 00:00 to 01:30 AM IST), New York is still in the afternoon of previous date (nyDate).
@@ -674,16 +687,7 @@ export function getAssetSessionStatus(categoryId, dateISO = getTodayIST()) {
 
     // If dateISO matches active New York date (e.g. Oct 8 when NY is on Oct 8):
     if (isUsMarketDate) {
-      const nyFormatter = new Intl.DateTimeFormat('en-GB', {
-        timeZone: 'America/New_York',
-        hour: 'numeric',
-        minute: 'numeric',
-        hour12: false
-      });
-      const parts = nyFormatter.formatToParts(now);
-      const hour = parseInt(parts.find(p => p.type === 'hour')?.value || '0', 10);
-      const minute = parseInt(parts.find(p => p.type === 'minute')?.value || '0', 10);
-      const curMin = hour * 60 + minute;
+      const curMin = getMinutesInZone(NY_HM_FORMATTER, now);
 
       if (curMin >= 570 && curMin <= 960) { // 09:30 AM to 04:00 PM ET
         return { isTradingDay: true, isOpenNow: true, sessionType: 'LIVE', status: 'MARKET_OPEN' };
@@ -736,16 +740,7 @@ export function getAssetSessionStatus(categoryId, dateISO = getTodayIST()) {
   if (categoryId === 'in_stocks') {
     const special = getSpecialTradingSession(dateISO, 'NSE');
     const [startH, startM] = (special?.startTime || '09:15').split(':').map(Number);
-    const istFormatter = new Intl.DateTimeFormat('en-GB', {
-      timeZone: 'Asia/Kolkata',
-      hour: 'numeric',
-      minute: 'numeric',
-      hour12: false
-    });
-    const parts = istFormatter.formatToParts(now);
-    const hour = parseInt(parts.find(p => p.type === 'hour')?.value || '0', 10);
-    const minute = parseInt(parts.find(p => p.type === 'minute')?.value || '0', 10);
-    const curMin = hour * 60 + minute;
+    const curMin = getMinutesInZone(IST_HM_FORMATTER, now);
     const startMin = startH * 60 + startM;
 
     if (curMin < startMin) {
@@ -757,16 +752,7 @@ export function getAssetSessionStatus(categoryId, dateISO = getTodayIST()) {
 
   // For Mutual Funds, AMFI NAV updates arrive late in the evening (usually 22:00 to 23:30 IST)
   if (categoryId === 'mutual_funds') {
-    const istFormatter = new Intl.DateTimeFormat('en-GB', {
-      timeZone: 'Asia/Kolkata',
-      hour: 'numeric',
-      minute: 'numeric',
-      hour12: false
-    });
-    const parts = istFormatter.formatToParts(now);
-    const hour = parseInt(parts.find(p => p.type === 'hour')?.value || '0', 10);
-    const minute = parseInt(parts.find(p => p.type === 'minute')?.value || '0', 10);
-    const curMin = hour * 60 + minute;
+    const curMin = getMinutesInZone(IST_HM_FORMATTER, now);
     // AMFI NAVs publish in late evening (22:00+ IST). Before 22:00 IST (1320 mins), status is PRE_MARKET
     if (curMin < 1320) {
       return { isTradingDay: true, isOpenNow: false, sessionType: 'EOD_NAV', status: 'PRE_MARKET' };
@@ -776,16 +762,7 @@ export function getAssetSessionStatus(categoryId, dateISO = getTodayIST()) {
 
   // For NPS schemes, Protean CRA NAV updates publish on T+1 morning or past 23:45 IST
   if (categoryId === 'nps') {
-    const istFormatter = new Intl.DateTimeFormat('en-GB', {
-      timeZone: 'Asia/Kolkata',
-      hour: 'numeric',
-      minute: 'numeric',
-      hour12: false
-    });
-    const parts = istFormatter.formatToParts(now);
-    const hour = parseInt(parts.find(p => p.type === 'hour')?.value || '0', 10);
-    const minute = parseInt(parts.find(p => p.type === 'minute')?.value || '0', 10);
-    const curMin = hour * 60 + minute;
+    const curMin = getMinutesInZone(IST_HM_FORMATTER, now);
     // Protean CRA NPS NAVs publish on T+1 morning or late night (23:45+ IST)
     if (curMin < 1425) { // 23:45 IST
       return { isTradingDay: true, isOpenNow: false, sessionType: 'EOD_NAV', status: 'PRE_MARKET' };
