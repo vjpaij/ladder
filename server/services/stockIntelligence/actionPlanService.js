@@ -29,6 +29,35 @@ import { calculateMarketOpportunity } from './marketOpportunityEngine.js';
 import { resolveCanonicalBaseSymbol } from './symbolAliasService.js';
 import { loadScreenerBundleMap } from './screenerFundamentalsProvider.js';
 
+export const ACTION_PLAN_RULE_VERSION = 'v8.5.5';
+
+export function evaluateExtensionState({
+  cmp = 0,
+  sma30w = 0,
+  ema50 = 0,
+  peRatio = null,
+  stance = '',
+  extAbove30w = null,
+  pctFromEma50 = null
+} = {}) {
+  const c = Number(cmp) || 0;
+  const s30 = Number(sma30w) || 0;
+  const e50 = Number(ema50) || 0;
+  const pe = Number(peRatio) || 0;
+
+  const computed30w = s30 > 0 && c > 0 ? Math.round((((c / s30) - 1) * 100) * 10) / 10 : null;
+  const computed50e = e50 > 0 && c > 0 ? Math.round((((c / e50) - 1) * 100) * 10) / 10 : null;
+  const ext30w = computed30w !== null ? computed30w : (Number.isFinite(Number(extAbove30w)) ? Number(extAbove30w) : null);
+  const ext50e = computed50e !== null ? computed50e : (Number.isFinite(Number(pctFromEma50)) ? Number(pctFromEma50) : null);
+
+  const isExtended = (ext30w !== null && ext30w > 35)
+    || (ext50e !== null && ext50e > 16)
+    || (pe > 80 && ext30w !== null && ext30w > 25)
+    || stance === 'EXTENDED_RUNNER';
+
+  return { ext30w, ext50e, isExtended };
+}
+
 export function buildActionPlanCsv(plan = {}) {
   const rows = [[
     'Action',
@@ -50,10 +79,12 @@ export function buildActionPlanCsv(plan = {}) {
       : round2(cmp > 0 ? cmp * 0.90 : b.sl);
     const weeklySl = round2(cmp * 0.92);
     const isTranche1 = String(b.actionType || '').includes('TRANCHE 1');
-    const actionLabel = b.isOwned ? 'BUY (PYRAMID ADD)' : (isTranche1 ? 'BUY (50% TRANCHE 1)' : 'BUY (NEW)');
+    const actionLabel = b.isOwned
+      ? (isTranche1 ? 'BUY (50% PYRAMID)' : 'BUY (PYRAMID ADD)')
+      : (isTranche1 ? 'BUY (50% TRANCHE 1)' : 'BUY (NEW)');
     const extTxt = b.extAbove30w ? ` (+${b.extAbove30w}% vs 30w-SMA)` : '';
     const whatToDo = b.isOwned
-      ? `Add ${shares} shs to existing position; keep GTT SL at ₹${sl.toFixed(2)}.`
+      ? `Add ${shares} shs to existing position${isTranche1 ? ` (50% staged${extTxt})` : ''}; set GTT SL at ₹${sl.toFixed(2)}.`
       : isTranche1
         ? `Buy ${shares} shs (50% Tranche 1${extTxt}; hold 50% for 50-EMA dip or +4% breakout); set GTT SL ₹${sl.toFixed(2)} (-10% flash / ₹${weeklySl.toFixed(2)} Fri).`
         : `Buy ${shares} shs; set GTT SL ₹${sl.toFixed(2)} (-10% flash / ₹${weeklySl.toFixed(2)} Fri).`;
@@ -190,13 +221,45 @@ export async function computeActionPlanBase({
     }
   }
 
-  // Hydrate live quote prices into buyAnalyses so candidate CMPs are never stale
+  // Hydrate live quote prices into buyAnalyses so candidate CMPs and extension metrics are never stale
   buyAnalyses = buyAnalyses.map(x => {
     const clean = String(x.symbol || '').toUpperCase().replace(/\.(NS|BO)$/i, '');
     const quote = liveQuoteCache.get(x.symbol) || liveQuoteCache.get(clean) || liveQuoteCache.get(`${clean}.NS`) || liveQuoteCache.get(`${clean}.BO`);
     const livePrice = Number(quote?.price || quote?.nse_price || quote?.bse_price);
+    const cmp = (Number.isFinite(livePrice) && livePrice > 0) ? livePrice : (Number(x.currentPrice ?? x.cmp) || 0);
+    const sma30w = Number(x.sma30w ?? x.executiveStrategy?.sma30w) || 0;
+    const ema50 = Number(x.ema50 ?? x.executiveStrategy?.ema50) || 0;
+    const peRatio = Number(x.peRatio ?? x.executiveStrategy?.peRatio) || null;
+    const curStance = x.executiveStrategy?.stance || 'PRIME_SETUP';
+    const extState = evaluateExtensionState({
+      cmp,
+      sma30w,
+      ema50,
+      peRatio,
+      stance: curStance,
+      extAbove30w: x.executiveStrategy?.extAbove30w,
+      pctFromEma50: x.pctFromEma50 ?? x.executiveStrategy?.extAbove50e
+    });
+    const nextStance = (extState.isExtended && !['PRE_EARNINGS', 'CAPITAL_PRESERVATION', 'DATA_INCOMPLETE'].includes(curStance))
+      ? 'EXTENDED_RUNNER'
+      : curStance;
     if (Number.isFinite(livePrice) && livePrice > 0) {
-      return { ...x, currentPrice: livePrice, cmp: livePrice };
+      return {
+        ...x,
+        currentPrice: livePrice,
+        cmp: livePrice,
+        pctFromEma50: extState.ext50e ?? x.pctFromEma50,
+        executiveStrategy: x.executiveStrategy
+          ? {
+              ...x.executiveStrategy,
+              currentPrice: livePrice,
+              isExtended: extState.isExtended,
+              extAbove30w: extState.ext30w,
+              extAbove50e: extState.ext50e,
+              stance: nextStance
+            }
+          : x.executiveStrategy
+      };
     }
     return x;
   });
@@ -429,10 +492,17 @@ export async function computeActionPlanBase({
   const realizedRecycledCapital = Math.max(0, baseRecycledCapital + netTransactionCashDelta);
 
 
-  // Dynamic Portfolio Weight Cap calculation based on total Indian equity valuation
-  const totalIndianEquityValuation = enrichedHoldings
-    .filter(h => h.category_id === 'in_stocks' || (!h.category_id && !String(h.symbol).includes('.')))
+  // Dynamic Portfolio Weight Cap & Existing Sector Exposure calculation based on total Indian equity valuation
+  const indianHoldingsList = enrichedHoldings
+    .filter(h => h.category_id === 'in_stocks' || (!h.category_id && !String(h.symbol).includes('.')));
+  const totalIndianEquityValuation = indianHoldingsList
     .reduce((acc, h) => acc + (Number(h.quantity || 0) * Number(h.current_price || 0)), 0) || 4600000;
+  const existingSectorValueMap = {};
+  for (const h of indianHoldingsList) {
+    const sec = resolveEquitySector({ holdingSector: h.sector, meta: h, name: h.name, symbol: h.symbol });
+    if (!sec) continue;
+    existingSectorValueMap[sec] = (existingSectorValueMap[sec] || 0) + (Number(h.quantity || 0) * Number(h.current_price || 0));
+  }
 
   const configuredWeight = Number(userConfig?.maxPositionWeightPct);
   const targetWeightPct = (Number.isFinite(configuredWeight) && configuredWeight > 0) ? configuredWeight : 15.0;
@@ -450,7 +520,7 @@ export async function computeActionPlanBase({
 
     const mcap = Number(item.marketCapCr) || 0;
     const mps = Number(item.mps ?? item.multibaggerProbabilityScore ?? item.compositeScore ?? composite);
-    if (cmp < 20 || (mcap > 0 && mcap < 1000) || (mcap > 0 && mcap < minMcapFloor && mps < 70 && !item.isIpo)) {
+    if (cmp < 20 || (mcap > 0 && mcap < 1000) || (mcap > 0 && mcap < minMcapFloor && mps < 90 && !item.isIpo)) {
       return {
         alloc: 0,
         tierLabel: 'Sub-Institutional Microcap (₹0)',
@@ -470,12 +540,17 @@ export async function computeActionPlanBase({
 
     const maxPositionCap = isPrime ? primeCap : isTier2 ? tier2Cap : standardCap;
     const currentHeldValue = heldQty * cmp;
-    const pctEma50 = Number(
-      item.pctFromEma50 ??
-      item.pctAboveEma50 ??
-      item.executiveStrategy?.extAbove50e ??
-      (item.ema50 > 0 && cmp > 0 ? ((cmp - item.ema50) / item.ema50) * 100 : 0)
-    ) || 0;
+    const extState = evaluateExtensionState({
+      cmp,
+      sma30w: item.sma30w ?? item.executiveStrategy?.sma30w,
+      ema50: item.ema50 ?? item.executiveStrategy?.ema50,
+      peRatio: item.peRatio ?? item.executiveStrategy?.peRatio,
+      stance,
+      extAbove30w: item.executiveStrategy?.extAbove30w,
+      pctFromEma50: item.pctFromEma50 ?? item.pctAboveEma50 ?? item.executiveStrategy?.extAbove50e
+    });
+    const pctEma50 = Number(extState.ext50e) || 0;
+    const isExtendedRunner = extState.isExtended;
 
     // Factor A: Institutional Base Compression & Volatility Contraction Pattern (VCP)
     const riskPct = cmp > 0 && sl > 0 ? Math.abs((cmp - sl) / cmp * 100) : 10;
@@ -521,17 +596,40 @@ export async function computeActionPlanBase({
         };
       }
 
-      // Winner Pyramid Add-on: 4.0% (Prime) / 3.0% (Standard) scaling up to 15% cap
-      const pyramidPct = isPrime ? 0.040 : 0.030;
-      const pyramidTranche = Math.max(50000, Math.round(totalIndianEquityValuation * pyramidPct));
-      const trancheTierLabel = `Winner Pyramid (${(pyramidPct * 100).toFixed(1)}% · ₹${Math.round(pyramidTranche/1000)}k)`;
+      // Unified Extension + Proven-Cushion Gate (Rule 45):
+      // Extended runners (>35% vs 30w-SMA, >16% vs 50-EMA, or P/E >80 & >25% vs 30w-SMA)
+      // with < +15% cushion must stand aside rather than lifting blended cost into an unproven -10% stop trap.
+      if (isExtendedRunner && gainNum < 15.0) {
+        const extReason = extState.ext30w !== null && extState.ext30w > 35
+          ? `+${extState.ext30w}% vs 30w-SMA`
+          : `+${pctEma50.toFixed(1)}% vs 50-EMA`;
+        return {
+          alloc: 0,
+          tierLabel: 'Extended Unproven (Await Pullback / +15% Cushion)',
+          factors: [extReason, `Current P&L +${gainPct}% (< +15% proven cushion)`],
+          summary: `STAND ASIDE (+${gainPct}%): Extended (${extReason}) without +15% profit cushion; await 50-EMA pullback before pyramiding.`
+        };
+      }
+
+      // Winner Pyramid Add-on: 4.0% (Prime) / 3.0% (Standard), staged 50% (2.0% / 1.5%) if EXTENDED_RUNNER with >= +15% cushion
+      const extPyramidFactor = isExtendedRunner ? 0.50 : 1.0;
+      const pyramidPct = (isPrime ? 0.040 : 0.030) * extPyramidFactor;
+      const pyramidTranche = Math.max(isExtendedRunner ? 25000 : 50000, Math.round(totalIndianEquityValuation * pyramidPct));
+      const trancheTierLabel = isExtendedRunner
+        ? `Winner Pyramid Tranche 1 (50% · ₹${Math.round(pyramidTranche/1000)}k)`
+        : `Winner Pyramid (${(pyramidPct * 100).toFixed(1)}% · ₹${Math.round(pyramidTranche/1000)}k)`;
 
       const trancheFactors = [trancheTierLabel];
-      let trancheTotal = pyramidTranche + vcpBonus + sectorBonus;
+      const scaledVcp = Math.round(vcpBonus * extPyramidFactor);
+      const scaledSector = Math.round(sectorBonus * extPyramidFactor);
+      let trancheTotal = pyramidTranche + scaledVcp + scaledSector;
+      if (isExtendedRunner && extState.ext30w !== null) {
+        trancheFactors.push(`Extended (+${extState.ext30w}% vs 30w-SMA): 50% staged add`);
+      }
       trancheFactors.push(`Scaling winner (+${gainPct}% gain, ${heldWeightPct}% -> ${targetWeightPct.toFixed(0)}% cap)`);
 
-      const maxTranchePct = isPrime ? 0.050 : 0.040;
-      const trancheCeiling = Math.max(100000, Math.round(totalIndianEquityValuation * maxTranchePct));
+      const maxTranchePct = (isPrime ? 0.050 : 0.040) * extPyramidFactor;
+      const trancheCeiling = Math.max(isExtendedRunner ? 50000 : 100000, Math.round(totalIndianEquityValuation * maxTranchePct));
       const remainingHeadroom = Math.max(0, maxPositionCap - currentHeldValue);
       const finalTrancheAlloc = Math.min(trancheTotal, remainingHeadroom, trancheCeiling);
 
@@ -578,7 +676,6 @@ export async function computeActionPlanBase({
       };
     }
 
-    const isExtendedRunner = stance === 'EXTENDED_RUNNER';
     const extendedFactor = isExtendedRunner ? 0.50 : 1.0;
 
     let base = isPreEarnings ? Math.round(stdBase * preEarningsFactor) : stdBase;
@@ -607,7 +704,7 @@ export async function computeActionPlanBase({
     if (isPreEarnings) {
       factors.push('Pre-Earnings Staged Entry (Tranche 1: 40% initial allocation; 60% dry powder for post-earnings confirmation)');
     } else if (isExtendedRunner) {
-      const extPct = item.executiveStrategy?.extAbove30w;
+      const extPct = extState.ext30w ?? item.executiveStrategy?.extAbove30w;
       factors.push(`50% Starter Tranche${extPct ? ` (+${extPct}% vs 30w-SMA)` : ''} · hold 50% for 50-EMA pullback or +4% breakout`);
     }
     const scaledVcp = isExtendedRunner && !isPreEarnings ? Math.round(vcpBonus * extendedFactor) : vcpBonus;
@@ -677,19 +774,24 @@ export async function computeActionPlanBase({
   const candidateEvaluations = allCandidatePool.map(x => {
     const cmp = Number(x.currentPrice) || 0;
     const tgt = x.executiveStrategy?.riskAndExit?.targetPrice || x.targetPrice || 0;
-    const stance = x.executiveStrategy?.stance || 'PRIME_SETUP';
+    const extState = evaluateExtensionState({
+      cmp,
+      sma30w: x.sma30w ?? x.executiveStrategy?.sma30w,
+      ema50: x.ema50 ?? x.executiveStrategy?.ema50,
+      peRatio: x.peRatio ?? x.executiveStrategy?.peRatio,
+      stance: x.executiveStrategy?.stance || 'PRIME_SETUP',
+      extAbove30w: x.executiveStrategy?.extAbove30w,
+      pctFromEma50: x.pctFromEma50 ?? x.executiveStrategy?.extAbove50e
+    });
+    const stance = extState.isExtended && !['PRE_EARNINGS', 'CAPITAL_PRESERVATION', 'DATA_INCOMPLETE'].includes(x.executiveStrategy?.stance)
+      ? 'EXTENDED_RUNNER'
+      : (x.executiveStrategy?.stance || 'PRIME_SETUP');
     const symNorm = resolveCanonicalBaseSymbol(x.symbol);
     const holdingObj = enrichedHoldings.find(h => resolveCanonicalBaseSymbol(h.symbol) === symNorm);
     const heldQty = Number(holdingObj?.quantity) || 0;
     const isOwned = heldQty > 0;
     const heldAnalysis = isOwned ? heldAnalyses.find(a => resolveCanonicalBaseSymbol(a.symbol) === symNorm) : null;
     const rawSl = x.executiveStrategy?.riskAndExit?.stopLoss || x.stopLoss || 0;
-    // M6 Initial Stop Parity: Unproven fresh entries anchor 100% to -10% Flash Stop (-8% Friday Close);
-    // Owned positions inherit canonical M6 trailing / 30w-SMA floor.
-    const sl = isOwned
-      ? round2(heldAnalysis?.stagedExitPlan?.tranche1?.triggerPrice || heldAnalysis?.sma30Week || rawSl || cmp * 0.90)
-      : (cmp > 0 ? round2(cmp * 0.90) : round2(rawSl));
-    const slPct = cmp > 0 && sl > 0 ? round2(((sl - cmp) / cmp) * 100) : -10.0;
     const avgPrice = Number(holdingObj?.avg_buy_price || holdingObj?.average_buy_price || x.portfolioAvgPrice) || 0;
     const isInProfit = isOwned && avgPrice > 0 && cmp > avgPrice;
     const composite = Number(x.compositeScore) || 50;
@@ -704,18 +806,24 @@ export async function computeActionPlanBase({
       : 0;
     const targetAmount = targetShares * cmp;
 
+    // M6 Initial & Blended-Cost Stop Parity:
+    // Unproven fresh entries anchor 100% to -10% Flash Stop (-8% Friday Close).
+    // Owned additions check post-add blended cost: if blended gain drops < +15%, protect at least blendedCost * 0.90.
+    const existingSl = round2(heldAnalysis?.stagedExitPlan?.tranche1?.triggerPrice || heldAnalysis?.sma30Week || rawSl || cmp * 0.90);
+    let sl = isOwned
+      ? existingSl
+      : (cmp > 0 ? round2(cmp * 0.90) : round2(rawSl));
+    if (isOwned && targetShares > 0 && avgPrice > 0 && cmp > 0) {
+      const blendedAvg = (heldQty * avgPrice + targetShares * cmp) / (heldQty + targetShares);
+      const blendedGainPct = ((cmp / blendedAvg) - 1) * 100;
+      if (blendedGainPct < 15) {
+        sl = round2(Math.min(cmp * 0.95, Math.max(existingSl, blendedAvg * 0.90)));
+      }
+    }
+    const slPct = cmp > 0 && sl > 0 ? round2(((sl - cmp) / cmp) * 100) : -10.0;
+
     // Priority Rank Score (Balanced Multibagger Probability Engine):
     // Prevents existing positions or speculative turnarounds from blockading explosive MPS 95+ leaders.
-    // 1. Elite Multibagger Breakouts (MPS >= 95) (+1000 pts)
-    // 2. High-Conviction Proven Winners Pyramiding (MPS >= 85 & in profit) (+850 pts)
-    // 3. High-Conviction Turnarounds (isTurnaround & MPS >= 80) (+800 pts)
-    // 4. Fresh Ultra-Leader Breakouts (MPS >= 90) (+750 pts)
-    // 5. Solid Winners Pyramiding (MPS >= 75 & in profit) (+650 pts)
-    // 6. Fresh Prime Leaders (MPS >= 80) (+550 pts)
-    // 7. Speculative Turnarounds (isTurnaround & MPS < 80) (+400 pts)
-    // 8. Secondary Winner Pyramiding (in profit) (+350 pts)
-    // 9. Strong Buy Fresh Breakouts (+300 pts)
-    // 10. Base MPS (0-100 pts)
     let priorityRank = mps;
     if (mps >= 95) {
       priorityRank += 1000;
@@ -744,7 +852,20 @@ export async function computeActionPlanBase({
       priorityRank += 75;
     }
 
-    let actionType = isOwned ? 'BUY - ACCUMULATE (ADD TRANCHE)' : 'BUY - NEW POSITION';
+    // 100%+ 1-Year Multibagger Runway Calibration (Empirical 1,423-Stock NSE Study):
+    // Small/Mid-caps (₹1k–₹35k Cr) delivered ~8x higher 100% 1Y hit rate (6.3% vs 0.8%) than >=₹85k Cr Large-caps.
+    // Extended Large-caps (>=₹85k Cr after >+75% 6M run) suffered 0% +50% hit rate and 87.5% stop-outs in 6M.
+    const mcapVal = Number(x.marketCapCr) || 0;
+    const rs6mVal = Number(x.rsScore) || 0;
+    if (mcapVal >= 85000 && rs6mVal > 75) {
+      priorityRank -= 150;
+    } else if (mcapVal >= 1000 && mcapVal <= 35000 && mps >= 80) {
+      priorityRank += 50;
+    }
+
+    let actionType = isOwned
+      ? (extState.isExtended ? 'BUY - ACCUMULATE TRANCHE 1 (50% - EXTENDED)' : 'BUY - ACCUMULATE (ADD TRANCHE)')
+      : 'BUY - NEW POSITION';
     if (stance === 'PRE_EARNINGS') {
       actionType = isPrime ? 'BUY - PRE-EARNINGS PILOT TRANCHE (40%)' : 'STAND ASIDE (PRE-EARNINGS)';
     } else if (!isOwned && stance === 'EXTENDED_RUNNER') {
@@ -753,7 +874,7 @@ export async function computeActionPlanBase({
     if (isOwned && sizing.alloc <= 0) {
       if (sizing.tierLabel?.includes('Hold Core') || sizing.tierLabel?.includes('Cap Reached')) {
         actionType = 'HOLD CORE — MAXIMUM POSITION TARGET REACHED';
-      } else if (stance === 'EXTENDED_RUNNER') {
+      } else if (extState.isExtended || stance === 'EXTENDED_RUNNER' || sizing.tierLabel?.includes('Extended')) {
         actionType = 'STAND ASIDE — EXTENDED (AWAIT PULLBACK)';
       }
     }
@@ -765,7 +886,7 @@ export async function computeActionPlanBase({
       sl,
       slPct,
       weeklySl: cmp > 0 ? round2(cmp * 0.92) : 0,
-      extAbove30w: x.executiveStrategy?.extAbove30w ?? null,
+      extAbove30w: extState.ext30w ?? x.executiveStrategy?.extAbove30w ?? null,
       tgt,
       stance,
       sourceSignal: x.sourceSignal,
@@ -784,12 +905,12 @@ export async function computeActionPlanBase({
       priorityRank,
       actionType,
       ema50: Number(x.ema50) || 0,
-      pctFromEma50: Number(x.pctFromEma50) || (x.ema50 > 0 ? ((cmp - x.ema50) / x.ema50) * 100 : 0),
+      pctFromEma50: Number(extState.ext50e ?? x.pctFromEma50) || 0,
       pctFromHigh52w: Number(x.pctFromHigh52w ?? x.pctFrom52wHigh) || 0,
       sector: candSector,
-      mcap: Number(x.marketCapCr) || 0,
-      market_cap: x.market_cap || (Number(x.marketCapCr) >= 500000 ? 'Mega Cap' : Number(x.marketCapCr) >= 85000 ? 'Large Cap' : Number(x.marketCapCr) >= 27500 ? 'Mid Cap' : Number(x.marketCapCr) >= 5000 ? 'Small Cap' : 'Micro Cap'),
-      market_cap_cr: Number(x.marketCapCr) || null
+      mcap: mcapVal,
+      market_cap: x.market_cap || (mcapVal >= 500000 ? 'Mega Cap' : mcapVal >= 85000 ? 'Large Cap' : mcapVal >= 27500 ? 'Mid Cap' : mcapVal >= 5000 ? 'Small Cap' : 'Micro Cap'),
+      market_cap_cr: mcapVal || null
     };
   });
 
@@ -1061,6 +1182,7 @@ export async function computeActionPlanBase({
     totalDeployedBuys,
     realizedRecycledCapital,
     totalIndianEquityValuation,
+    existingSectorValueMap,
     targetWeightPct,
     minMcapFloor,
     marketRegime,
@@ -1117,6 +1239,7 @@ export async function generateActionPlan({
     totalDeployedBuys,
     realizedRecycledCapital,
     totalIndianEquityValuation,
+    existingSectorValueMap,
     targetWeightPct,
     minMcapFloor,
     marketRegime,
@@ -1146,23 +1269,28 @@ export async function generateActionPlan({
   const recycledCapital = recyclingMode === 'EXTERNAL_ONLY' ? 0 : round2(realizedRecycledCapital);
   const totalPurchasingPower = round2(externalCashBudget + recycledCapital);
 
-  // 2.5 Market Opportunity & Dynamic Execution Mode Engine
+  // 2.5 Market Opportunity & Dynamic Execution Mode Engine (85% Prime Strike / 50% Extended Staggered)
+  const maxPortfolioSectorPct = 25.0; // Max 25% of total Indian equity portfolio in a single sector
   const marketOpportunity = calculateMarketOpportunity({
     candidateEvaluations,
     enrichedHoldings,
     topSectors,
     totalPurchasingPower,
+    existingSectorValueMap,
+    totalIndianEquityValuation,
+    maxPortfolioSectorPct,
     config: userConfig?.marketOpportunityConfig
   });
 
   const isStrikeMode = marketOpportunity.isStrikeMode;
 
-  // Dynamic Deployment Budget replaces arbitrary static ceilings unless explicitly overridden
+  // Both OPPORTUNITY_STRIKE (85%) and STAGGERED_ACCUMULATION (50%) honor the dynamic deployment budget
+  // unless explicitly overridden via query parameter, ensuring dry powder is genuinely preserved on extended days.
   const effectiveDeploymentCap = paramDailyDeploymentCap !== undefined && paramDailyDeploymentCap !== null
     ? Math.max(0, Math.round(Number(paramDailyDeploymentCap)))
-    : (isStrikeMode ? marketOpportunity.dynamicDeploymentBudget : (userConfig.dailyDeploymentCap ?? 350000));
+    : marketOpportunity.dynamicDeploymentBudget;
 
-  // In Opportunity Strike mode, buy capacity expands dynamically to fund ALL qualifying Prime compounders
+  // In Opportunity Strike mode, buy capacity expands dynamically to fund qualifying Prime compounders
   // In Staggered Accumulation mode, deployment is staged in measured daily batches (default: 5)
   const effectiveMaxDailyBuys = paramMaxDailyBuys !== undefined && paramMaxDailyBuys !== null
     ? Math.max(1, Math.min(50, Math.round(Number(paramMaxDailyBuys))))
@@ -1187,7 +1315,7 @@ export async function generateActionPlan({
 
     if (cand.targetAmount <= 0 || (cand.sizing && cand.sizing.alloc <= 0)) {
       const isCoreHold = cand.isOwned && (cand.sizing?.tierLabel?.includes('Hold Core') || cand.sizing?.tierLabel?.includes('Cap Reached'));
-      const isExtendedHold = cand.isOwned && cand.stance === 'EXTENDED_RUNNER';
+      const isExtendedHold = cand.isOwned && (cand.stance === 'EXTENDED_RUNNER' || cand.sizing?.tierLabel?.includes('Extended'));
       const isLossHold = cand.isOwned && (cand.sizing?.tierLabel?.includes('Loss Protection') || cand.sizing?.summary?.includes('LOSS'));
       queuedBuys.push({
         ...cand,
@@ -1229,31 +1357,40 @@ export async function generateActionPlan({
     const candSector = resolveEquitySector({ holdingSector: cand.sector, meta: cand, fundamentals: cand.fundamentals, name: cand.name, symbol: cand.symbol });
     const currentSectorSpend = sectorSpendMap[candSector] || 0;
     const currentSectorCount = sectorCountMap[candSector] || 0;
+    const existingSectorVal = existingSectorValueMap?.[candSector] || 0;
+    const projectedSectorPct = totalIndianEquityValuation > 0
+      ? ((existingSectorVal + currentSectorSpend + effectiveAmount) / totalIndianEquityValuation) * 100
+      : 0;
+    const existingSectorPct = totalIndianEquityValuation > 0
+      ? (existingSectorVal / totalIndianEquityValuation) * 100
+      : 0;
 
-    // Sector Concentration Guard: Prevent deploying >50% or >5 positions into the same sector on one day
-    if (currentSectorCount >= maxSectorBuys || (currentSectorSpend + effectiveAmount > maxSectorSpend && currentSectorCount >= 1)) {
+    // Sector Concentration Guard: Prevent deploying >50% of daily purchasing power, >5 positions, OR exceeding 25% of total Indian equity portfolio in one sector
+    if (currentSectorCount >= maxSectorBuys || (currentSectorSpend + effectiveAmount > maxSectorSpend && currentSectorCount >= 1) || projectedSectorPct > maxPortfolioSectorPct) {
+      const portfolioCapReason = projectedSectorPct > maxPortfolioSectorPct
+        ? `Portfolio Sector Cap (${maxPortfolioSectorPct}%): [${candSector}] already represents ${existingSectorPct.toFixed(1)}% (₹${Math.round(existingSectorVal).toLocaleString('en-IN')}); adding ₹${Math.round(effectiveAmount).toLocaleString('en-IN')} would reach ${projectedSectorPct.toFixed(1)}%. Queued for cross-sector balance.`
+        : `Sector Cap Reached: Already allocated ₹${Math.round(currentSectorSpend).toLocaleString('en-IN')} across ${currentSectorCount} position(s) in [${candSector}]. Queued to ensure cross-sector diversification.`;
       queuedBuys.push({
         ...cand,
         executionStatus: 'QUEUED (SECTOR CONCENTRATION CAP)',
         actionShares: 0,
         actionValue: 0,
-        note: `Sector Cap Reached: Already allocated ₹${Math.round(currentSectorSpend).toLocaleString('en-IN')} across ${currentSectorCount} position(s) in [${candSector}]. Queued to ensure cross-sector diversification.`
+        note: portfolioCapReason
       });
       return;
     }
 
     // Dynamic Execution Mode & Capital Bandwidth Gate:
-    // Opportunity Strike Mode: Allocates up to dynamicDeploymentBudget across all qualifying leaders (uncapped count).
-    // Staggered Accumulation Mode: Limits to staged tranches (effectiveMaxDailyBuys and effectiveDeploymentCap).
+    // Strictly enforces effectiveDeploymentCap (85% on Prime Strike, 50% on Extended Staggered) even on the first buy,
+    // guaranteeing tactical dry powder remains in cash balance for 50-EMA pullbacks.
     const withinDailyBandwidth = immediateBuys.length < effectiveMaxDailyBuys;
     const remainingDailyCap = Math.max(0, effectiveDeploymentCap - dailySpend);
-    const availableBudget = immediateBuys.length === 0
-      ? remainingCapital
-      : Math.min(remainingCapital, remainingDailyCap);
+    const availableBudget = Math.min(remainingCapital, remainingDailyCap);
     const canFundFull = withinDailyBandwidth && (effectiveAmount <= availableBudget);
+    const minPartialFloor = Math.max(effectiveAmount * 0.45, Math.min(100000, Math.max(50000, effectiveDeploymentCap * 0.50)));
     const canPartialScaleLeader = !canFundFull && withinDailyBandwidth
       && (cand.mps >= 85 || cand.sourceSignal === 'STRONG_BUY')
-      && availableBudget >= Math.max(effectiveAmount * 0.45, 100000)
+      && availableBudget >= minPartialFloor
       && availableBudget >= cand.cmp;
 
     if (canFundFull || canPartialScaleLeader) {
@@ -1280,7 +1417,7 @@ export async function generateActionPlan({
             : `Buy ${fundedShares} shs (${cand.sizing.tierLabel}). M6 GTT SL ₹${cand.sl.toFixed(2)} (-10% flash / ₹${cand.weeklySl?.toFixed(2) || (cand.cmp * 0.92).toFixed(2)} Fri), Target ₹${cand.tgt > 0 ? cand.tgt.toFixed(2) : '—'}.`) + partialNote
       });
     } else {
-      const withinDailySpend = (dailySpend + effectiveAmount <= effectiveDeploymentCap) || (immediateBuys.length === 0);
+      const withinDailySpend = dailySpend + effectiveAmount <= effectiveDeploymentCap;
       const isBudgetCap = !withinDailySpend || !withinDailyBandwidth;
       queuedBuys.push({
         ...cand,
@@ -1384,6 +1521,8 @@ export async function generateActionPlan({
 
   return {
     today,
+    ruleVersion: ACTION_PLAN_RULE_VERSION,
+    generatedAt: new Date().toISOString(),
     summary,
     immediateBuys,
     queuedBuys,

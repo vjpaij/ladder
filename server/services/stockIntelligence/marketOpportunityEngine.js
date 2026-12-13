@@ -70,16 +70,17 @@ const DEFAULT_CONFIG = {
     minHoldingsForAnalysis: 3,
   },
 
-  // Deployment Mode & Scaling Thresholds
+  // Deployment Mode & Scaling Thresholds (Empirically Validated 4-Regime Rule: 85% Prime Strike / 50% Extended Staggered)
   deployment: {
     strikeMoiThreshold: 65,
-    highQualityClusterThreshold: 3, // Min candidates with MPS >= 80 to trigger strike mode
-    highQualityMpsThreshold: 80,
+    highQualityClusterThreshold: 2, // Min actionable non-extended Prime candidates (MPS >= 85) to trigger strike mode
+    highQualityMpsThreshold: 85,
+    pullbackSupportStrikeRatio: 0.40, // >= 40% of Stage-2 candidates in 50-EMA pullback zone with MOI >= 65 also triggers Strike
     strikeProgressTargetMoi: 75,
     staggeredBaseMoi: 50,
     budgetRatio: {
-      strike: { min: 0.85, max: 1.00 },
-      staggered: { min: 0.30, max: 0.50 },
+      strike: { min: 0.85, max: 0.85 },    // 85% Prime Strike (retains 15% opportunistic buffer)
+      staggered: { min: 0.50, max: 0.50 }, // 50% Extended Staggered (retains 50% dry powder for pullbacks)
     },
   },
 
@@ -359,25 +360,65 @@ function calculateMoi(componentScores, weights, portfolioTailwindBonus, config) 
 }
 
 /**
- * Determines deployment mode based on MOI and quality cluster
+ * Determines whether a candidate is an actionable, non-extended Prime setup
+ * (excluding STAND ASIDE, EXTENDED_RUNNER, PRE_EARNINGS, and sector-capped candidates when sizing metadata is present).
  */
-function determineDeploymentMode(moi, candidateEvaluations, config) {
-  const { strikeMoiThreshold, highQualityClusterThreshold, highQualityMpsThreshold } = config.deployment;
+function isActionableNonExtendedPrime(c, mpsThreshold, sectorContext = null) {
+  if (!c) return false;
+  const mps = Number(c.mps);
+  if (!Number.isFinite(mps) || mps < mpsThreshold) return false;
 
-  const highQualityCount = Array.isArray(candidateEvaluations)
-    ? candidateEvaluations.filter(c => c && Number.isFinite(Number(c.mps)) && Number(c.mps) >= highQualityMpsThreshold).length
-    : 0;
+  // Exclude candidates that cannot be deployed today (sizing alloc === 0, targetAmount === 0, or PRE_EARNINGS)
+  if (c.targetAmount !== undefined && Number(c.targetAmount) <= 0) return false;
+  if (c.sizing && Number(c.sizing.alloc) <= 0) return false;
+  if (c.stance === 'PRE_EARNINGS') return false;
 
-  const hasHighQualityCluster = highQualityCount >= highQualityClusterThreshold;
-  const isStrikeMode = moi >= strikeMoiThreshold || hasHighQualityCluster;
+  // Exclude EXTENDED_RUNNERs (>35% vs 30w-SMA or >16% vs 50-EMA) from triggering full Prime Strike
+  if (c.stance === 'EXTENDED_RUNNER') return false;
+  if (Number.isFinite(Number(c.extAbove30w)) && Number(c.extAbove30w) > 35) return false;
+  if (Number.isFinite(Number(c.pctFromEma50)) && Number(c.pctFromEma50) > 16) return false;
+
+  // Exclude candidates already blocked by the portfolio-wide sector cap
+  if (sectorContext && sectorContext.totalIndianEquityValuation > 0 && c.sector) {
+    const existingVal = sectorContext.existingSectorValueMap?.[c.sector] || 0;
+    const effectiveAmt = Number(c.targetAmount) || 0;
+    const projectedPct = ((existingVal + effectiveAmt) / sectorContext.totalIndianEquityValuation) * 100;
+    if (projectedPct > (sectorContext.maxPortfolioSectorPct || 25.0)) return false;
+  }
+
+  return true;
+}
+
+/**
+ * Determines deployment mode based on actionable Prime setups, 50-EMA pullback breadth, and MOI
+ */
+function determineDeploymentMode(moi, candidateEvaluations, ema50SupportDetails, sectorContext, config) {
+  const {
+    strikeMoiThreshold,
+    highQualityClusterThreshold,
+    highQualityMpsThreshold,
+    pullbackSupportStrikeRatio
+  } = config.deployment;
+
+  const list = Array.isArray(candidateEvaluations) ? candidateEvaluations : [];
+  const highQualityCount = list.filter(c => c && Number.isFinite(Number(c.mps)) && Number(c.mps) >= 80).length;
+  const primeActionableCount = list.filter(c => isActionableNonExtendedPrime(c, highQualityMpsThreshold, sectorContext)).length;
+  const supportRatio = Number(ema50SupportDetails?.supportRatio) || 0;
+
+  const hasPrimeCluster = primeActionableCount >= highQualityClusterThreshold;
+  const hasPullbackBroadStrike = moi >= strikeMoiThreshold && (primeActionableCount >= 1 || supportRatio >= (pullbackSupportStrikeRatio ?? 0.40));
+  const isStrikeMode = hasPrimeCluster || hasPullbackBroadStrike;
 
   return {
     mode: isStrikeMode ? 'OPPORTUNITY_STRIKE' : 'STAGGERED_ACCUMULATION',
     isStrikeMode,
     trigger: {
       moiThresholdMet: moi >= strikeMoiThreshold,
-      highQualityCluster: hasHighQualityCluster,
+      highQualityCluster: hasPrimeCluster,
+      pullbackBroadStrike: hasPullbackBroadStrike,
+      primeActionableCount,
       highQualityCount,
+      supportRatio,
       moi,
       threshold: strikeMoiThreshold,
     },
@@ -388,27 +429,10 @@ function determineDeploymentMode(moi, candidateEvaluations, config) {
  * Calculates dynamic deployment budget ratio and amount
  */
 function calculateDeploymentBudget(modeInfo, totalPurchasingPower, config) {
-  const { budgetRatio, strikeProgressTargetMoi, staggeredBaseMoi } = config.deployment;
+  const { budgetRatio } = config.deployment;
   const ratios = modeInfo.isStrikeMode ? budgetRatio.strike : budgetRatio.staggered;
 
-  const moi = modeInfo.trigger.moi;
-  const threshold = modeInfo.trigger.threshold;
-
-  let ratio;
-  if (modeInfo.isStrikeMode) {
-    const progress = clamp((moi - threshold) / (strikeProgressTargetMoi - threshold), 0, 1);
-    ratio = ratios.min + (ratios.max - ratios.min) * progress;
-    if (modeInfo.trigger.highQualityCount >= 25 || moi >= strikeProgressTargetMoi) {
-      ratio = ratios.max;
-    } else if (modeInfo.trigger.highQualityCount >= 10) {
-      ratio = Math.max(ratio, 0.95);
-    }
-  } else {
-    const progress = clamp(moi / staggeredBaseMoi, 0, 1);
-    ratio = ratios.min + (ratios.max - ratios.min) * progress;
-  }
-
-  ratio = clamp(ratio, ratios.min, ratios.max);
+  const ratio = clamp(modeInfo.isStrikeMode ? ratios.max : ratios.min, ratios.min, ratios.max);
   const budgetInr = Math.round(Number(totalPurchasingPower || 0) * ratio);
 
   return {
@@ -424,22 +448,24 @@ function calculateDeploymentBudget(modeInfo, totalPurchasingPower, config) {
 function generateModeNarrative(modeInfo, budgetInfo, componentScores, config) {
   const { isStrikeMode, trigger } = modeInfo;
   const moi = trigger.moi;
-  const highQualityCount = trigger.highQualityCount;
+  const primeCount = trigger.primeActionableCount || 0;
   const formattedBudget = '₹' + Math.round(budgetInfo.budgetInr / 1000).toLocaleString('en-IN') + 'k';
+  const deployPct = Math.round(budgetInfo.ratio * 100);
+  const reservePct = Math.max(0, 100 - deployPct);
 
   let headline, narrative;
 
   if (isStrikeMode) {
     if (trigger.highQualityCluster) {
-      headline = `🎯 OPPORTUNITY STRIKE: High-Quality Cluster Active (${highQualityCount} stocks ≥ ${config.deployment.highQualityMpsThreshold} MPS, MOI ${moi}/100)`;
-      narrative = `Market opportunity is exceptionally ripe. High density of prime breakout setups and profitable compounder additions detected. Dynamic budget expanded to ${formattedBudget} (${Math.round(budgetInfo.ratio * 100)}% of purchasing power) to fund all qualifying setups without artificial limits.`;
+      headline = `🎯 OPPORTUNITY STRIKE: ${primeCount} Prime Non-Extended Leaders Active (MPS ≥ ${config.deployment.highQualityMpsThreshold}, MOI ${moi}/100)`;
+      narrative = `Prime non-extended setups are actionable without chasing vertical spikes. Deploying ${formattedBudget} (${deployPct}% of purchasing power) while preserving a ${reservePct}% tactical pullback reserve.`;
     } else {
-      headline = `⚡ OPPORTUNITY STRIKE: Broad Market Opportunity (MOI ${moi}/100)`;
-      narrative = `Strong confluence across 50-EMA support tests, VCP compressions, and sector leadership. Strike mode active: deploying ${formattedBudget} aggressively into top-decile compounders.`;
+      headline = `⚡ OPPORTUNITY STRIKE: Pullback Support & Prime Confluence (MOI ${moi}/100)`;
+      narrative = `Broad 50-EMA pullback support (${Math.round((trigger.supportRatio || 0) * 100)}%) and Prime setup confluence active. Deploying ${formattedBudget} (${deployPct}% of purchasing power) while keeping a ${reservePct}% tactical buffer.`;
     }
   } else {
-    headline = `⏳ STAGGERED ACCUMULATION: Measured Staged Execution (MOI ${moi}/100)`;
-    narrative = `Selective market environment. Staggering ${formattedBudget} (${Math.round(budgetInfo.ratio * 100)}% of purchasing power) into highest-conviction leaders while preserving dry powder until broad momentum solidifies.`;
+    headline = `⏳ STAGGERED ACCUMULATION: Preserving ${reservePct}% Dry Powder for Pullbacks (MOI ${moi}/100)`;
+    narrative = `No actionable non-extended Prime cluster (candidates are extended or sector-capped). Deploying ${formattedBudget} (${deployPct}% of purchasing power) and keeping ${reservePct}% in cash balance for 50-EMA pullbacks and fresh Prime breakouts.`;
   }
 
   return { headline, narrative };
@@ -453,6 +479,9 @@ export function calculateMarketOpportunity({
   enrichedHoldings = [],
   topSectors = [],
   totalPurchasingPower = 0,
+  existingSectorValueMap = null,
+  totalIndianEquityValuation = 0,
+  maxPortfolioSectorPct = 25.0,
   config: customConfig = {}
 } = {}) {
   const config = {
@@ -489,8 +518,12 @@ export function calculateMarketOpportunity({
     portfolioTailwind,
   };
 
+  const sectorContext = existingSectorValueMap
+    ? { existingSectorValueMap, totalIndianEquityValuation, maxPortfolioSectorPct }
+    : null;
+
   const moi = calculateMoi(componentScores, config.weights, portfolioTailwind.bonus, config);
-  const modeInfo = determineDeploymentMode(moi, candidateEvaluations, config);
+  const modeInfo = determineDeploymentMode(moi, candidateEvaluations, ema50PullbackSupport.details, sectorContext, config);
   const budgetInfo = calculateDeploymentBudget(modeInfo, totalPurchasingPower, config);
   const { headline, narrative } = generateModeNarrative(modeInfo, budgetInfo, componentScores, config);
 

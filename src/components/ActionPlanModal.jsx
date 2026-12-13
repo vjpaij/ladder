@@ -865,7 +865,7 @@ export default function ActionPlanModal({ isOpen, onClose }) {
                                       ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300 border border-amber-500/30'
                                       : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border border-emerald-500/30'
                                 }`}>
-                                  {isAccumulate ? 'PYRAMID TRANCHE' : isTranche1 ? 'TRANCHE 1 (50%)' : isPilot ? 'PILOT TRANCHE' : 'NEW POSITION'}
+                                  {isAccumulate ? (isTranche1 ? 'PYRAMID (50%)' : 'PYRAMID TRANCHE') : isTranche1 ? 'TRANCHE 1 (50%)' : isPilot ? 'PILOT TRANCHE' : 'NEW POSITION'}
                                 </span>
                                 {b.mps !== undefined && (
                                   <span className="inline-block px-1.5 py-0.5 text-[10px] font-mono font-bold rounded bg-indigo-500/15 text-indigo-500 border border-indigo-500/30" title={`Multibagger Probability Score: ${b.mps}/100`}>

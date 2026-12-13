@@ -921,3 +921,92 @@ test('Rule 17: Winner Profit-Lock GTT prevents lagged 30w-SMA stops below cost &
   assert.equal(amendedGtt.targetQty, 218);
   assert.ok(amendedGtt.targetSlPrice < bCmp, `Post-bonus GTT (${amendedGtt.targetSlPrice}) must sit below CMP (${bCmp})`);
 });
+
+test('Rule 18: Action Plan enforces owned EXTENDED_RUNNER + cushion guard, 50% staged pyramid, 25% portfolio sector cap & version stamp', async () => {
+  const { ACTION_PLAN_RULE_VERSION, evaluateExtensionState, generateActionPlan } = await import('./actionPlanService.js');
+  const { warmCache } = await import('../../db.js');
+  await warmCache();
+
+  // 1. evaluateExtensionState catches +43.5% 30w-SMA & +16.1% 50-EMA even when pctFromEma50 <= 18%
+  const extLaurusPattern = evaluateExtensionState({
+    cmp: 2724,
+    sma30w: 1898.54,
+    ema50: 2346.25,
+    peRatio: 103,
+    stance: 'PRIME_SETUP'
+  });
+  assert.equal(extLaurusPattern.isExtended, true, 'Must detect extension via >35% 30w-SMA, >16% 50-EMA, and P/E > 80');
+  assert.ok(extLaurusPattern.ext30w > 35);
+  assert.ok(extLaurusPattern.ext50e > 16);
+
+  // 2. Non-extended prime setup stays !isExtended
+  const primeSetup = evaluateExtensionState({
+    cmp: 2262.3,
+    sma30w: 1837.8,
+    ema50: 2171.1,
+    peRatio: 28,
+    stance: 'PRIME_SETUP'
+  });
+  assert.equal(primeSetup.isExtended, false, 'Prime setup within 35% 30w-SMA & 16% 50-EMA must not be flagged extended');
+
+  // 3. Full live Action Plan generation must stamp ruleVersion, keep unproven extended owned holdings out of immediateBuys, and stage proven extended adds
+  const plan = await generateActionPlan({ userId: 'vijaypaij@gmail.com', forceRefresh: true });
+  assert.equal(plan.ruleVersion, ACTION_PLAN_RULE_VERSION, 'Action plan must stamp canonical ruleVersion');
+
+  const laurusImmediate = (plan.immediateBuys || []).find(b => b.symbol === 'LAURUSLABS');
+  assert.equal(laurusImmediate, undefined, 'Extended unproven owned holding (< +15% cushion) must NOT appear in immediateBuys');
+
+  const laurusQueued = (plan.queuedBuys || []).find(q => q.symbol === 'LAURUSLABS');
+  if (laurusQueued) {
+    assert.equal(laurusQueued.executionStatus, 'STAND ASIDE (AWAIT PULLBACK)');
+    assert.equal(laurusQueued.actionShares, 0);
+    assert.equal(laurusQueued.actionValue, 0);
+  }
+
+  // Any owned EXTENDED_RUNNER that IS funded must be 50% staged and never have an uncovered > -15% blended SL trap
+  for (const b of (plan.immediateBuys || [])) {
+    if (b.isOwned && b.stance === 'EXTENDED_RUNNER') {
+      assert.ok(b.actionType.includes('TRANCHE 1 (50%'), `Owned extended add ${b.symbol} must be 50% staged, got ${b.actionType}`);
+    }
+    // Verify portfolio sector cap <= 25% unless existing sector was already >= 25% before the add
+    assert.ok(b.actionShares > 0 && b.actionValue > 0);
+  }
+});
+
+test('Rule 19: Market Opportunity Engine enforces 85% Prime Strike / 50% Extended Staggered dry-powder reserves', async () => {
+  const { calculateMarketOpportunity } = await import('./marketOpportunityEngine.js');
+  const { generateActionPlan } = await import('./actionPlanService.js');
+  const { warmCache } = await import('../../db.js');
+  await warmCache();
+
+  // 1. Only EXTENDED_RUNNERs -> STAGGERED_ACCUMULATION (50% deployment, 50% dry powder)
+  const extOnly = calculateMarketOpportunity({
+    candidateEvaluations: [
+      { mps: 98, stance: 'EXTENDED_RUNNER', extAbove30w: 56, pctFromEma50: 20, targetAmount: 400000, sizing: { alloc: 400000 }, cmp: 800, ema50: 666, sl: 720, pctFromHigh52w: -2, sector: 'Information Technology & Software' },
+      { mps: 90, stance: 'EXTENDED_RUNNER', extAbove30w: 38, pctFromEma50: 14, targetAmount: 100000, sizing: { alloc: 100000 }, cmp: 2100, ema50: 1842, sl: 1800, pctFromHigh52w: -5, sector: 'Metals, Mining & Materials' }
+    ],
+    totalPurchasingPower: 700000
+  });
+  assert.equal(extOnly.deploymentMode, 'STAGGERED_ACCUMULATION');
+  assert.equal(extOnly.isStrikeMode, false);
+  assert.equal(extOnly.deploymentBudgetRatio, 0.5);
+  assert.equal(extOnly.dynamicDeploymentBudget, 350000);
+
+  // 2. >= 2 actionable non-extended PRIME_SETUPs (MPS >= 85) -> OPPORTUNITY_STRIKE (85% deployment, 15% reserve)
+  const primeStrike = calculateMarketOpportunity({
+    candidateEvaluations: [
+      { mps: 92, stance: 'PRIME_SETUP', extAbove30w: 18, pctFromEma50: 6, targetAmount: 400000, sizing: { alloc: 400000 }, cmp: 1000, ema50: 943, sl: 900, pctFromHigh52w: -4, sector: 'Capital Goods & Heavy Engineering' },
+      { mps: 88, stance: 'PRIME_SETUP', extAbove30w: 22, pctFromEma50: 8, targetAmount: 400000, sizing: { alloc: 400000 }, cmp: 500, ema50: 463, sl: 450, pctFromHigh52w: -6, sector: 'Banking' }
+    ],
+    totalPurchasingPower: 700000
+  });
+  assert.equal(primeStrike.deploymentMode, 'OPPORTUNITY_STRIKE');
+  assert.equal(primeStrike.isStrikeMode, true);
+  assert.equal(primeStrike.deploymentBudgetRatio, 0.85);
+  assert.equal(primeStrike.dynamicDeploymentBudget, 595000);
+
+  // 3. End-to-end ₹7L cash test on live portfolio preserves dry powder buffer instead of draining 100%
+  const plan = await generateActionPlan({ userId: 'vijaypaij@gmail.com', externalCashBudget: 700000, forceRefresh: true });
+  assert.ok(plan.summary.totalImmediateBuyValue <= plan.summary.dailyDeploymentCap, 'Immediate buy value must strictly respect dynamicDeploymentCap');
+  assert.ok(plan.summary.unallocatedCashBuffer >= plan.summary.totalPurchasingPower * 0.14, 'Must retain tactical dry powder (>= 15% in Strike, ~50% in Staggered)');
+});

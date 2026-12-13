@@ -22,7 +22,7 @@ import { loadAllCachedUsFundamentals } from '../services/stockIntelligence/usFun
 import { logSyncEvent } from '../services/syncLogService.js';
 import { liveQuoteCache, resolveHoldingPrice, refreshActiveHoldingsPrices, buildCanonicalLivePriceMap } from '../services/priceEngine.js';
 import { validateAndHealStockData } from '../services/stockIntelligence/dataIntegrityValidator.js';
-import { generateActionPlan, invalidateActionPlanBaseCache, buildActionPlanCsv } from '../services/stockIntelligence/actionPlanService.js';
+import { ACTION_PLAN_RULE_VERSION, generateActionPlan, invalidateActionPlanBaseCache, buildActionPlanCsv } from '../services/stockIntelligence/actionPlanService.js';
 import { runBuyAnalysisEngine, invalidateBuyCache } from './buyAnalysis.js';
 import { registerCacheInvalidator } from '../services/cacheCoordinator.js';
 
@@ -131,11 +131,11 @@ export async function warmStockIntelligenceCache() {
 
     // 2. Instant restore action plan from disk snapshot (< 2ms, 0 CPU blocking)
     const diskActionPlan = loadActionPlanSnapshotFromDisk();
-    if (diskActionPlan && diskActionPlan.summary) {
+    if (diskActionPlan && diskActionPlan.summary && diskActionPlan.ruleVersion === ACTION_PLAN_RULE_VERSION) {
       cachedActionPlan = diskActionPlan;
       cachedActionPlanKey = 'default_vijaypaij@gmail.com';
       cachedActionPlanTimestamp = Date.now();
-      console.log(`[Stock Intelligence] Instantly restored action plan from disk snapshot (0ms CPU wait).`);
+      console.log(`[Stock Intelligence] Instantly restored action plan from disk snapshot (${diskActionPlan.ruleVersion}, 0ms CPU wait).`);
     }
 
     if (!cachedOverview) {
@@ -992,10 +992,10 @@ router.get('/stock-intelligence/action-plan', authenticateToken, async (req, res
     const todayIST = getTodayIST();
     const now = Date.now();
 
-    // 1. Fast in-memory cache hit (< 1ms) with live holding & quote reconciliation (guarded against stale date)
+    // 1. Fast in-memory cache hit (< 1ms) with live holding & quote reconciliation (guarded against stale date and rule version)
     if (!forceRefresh && !cachedActionPlan) {
       const diskPlan = loadActionPlanSnapshotFromDisk();
-      if (diskPlan && diskPlan.summary && diskPlan.today === todayIST) {
+      if (diskPlan && diskPlan.summary && diskPlan.today === todayIST && diskPlan.ruleVersion === ACTION_PLAN_RULE_VERSION) {
         const defaultCashMatch = Number(externalCash ?? 0) === Number(diskPlan.summary.externalCashBudget ?? 0);
         const defaultModeMatch = !recyclingMode || recyclingMode === (diskPlan.recyclingMode || userConfig.recyclingMode);
         const currentHoldings = await db.select('holdings').catch(() => []);
@@ -1013,7 +1013,7 @@ router.get('/stock-intelligence/action-plan', authenticateToken, async (req, res
       }
     }
 
-    if (!forceRefresh && cachedActionPlan && cachedActionPlanKey === cacheKey && cachedActionPlan.today === todayIST && (now - cachedActionPlanTimestamp < ACTION_PLAN_TTL_MS)) {
+    if (!forceRefresh && cachedActionPlan && cachedActionPlanKey === cacheKey && cachedActionPlan.today === todayIST && cachedActionPlan.ruleVersion === ACTION_PLAN_RULE_VERSION && (now - cachedActionPlanTimestamp < ACTION_PLAN_TTL_MS)) {
       return res.json(await reconcileActionPlanWithLiveHoldings(cachedActionPlan));
     }
 
