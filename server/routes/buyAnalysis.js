@@ -40,7 +40,7 @@ let _buyAnalysisInFlightPromise = null;
 const BUY_CACHE_TTL_MS = 15 * 60 * 1000;
 const SNAPSHOT_FILE = path.join(process.cwd(), 'data', 'buy_analysis_snapshot.json');
 
-export const BUY_ANALYSIS_RULE_VERSION = 'v8.4.9';
+export const BUY_ANALYSIS_RULE_VERSION = 'v8.5.6';
 
 function saveBuySnapshotToDisk(snapshotObj) {
   try {
@@ -85,8 +85,8 @@ let _warmingUpdatedCount = 0;
 const _attemptedWarmingSymbols = new Set();
 
 function triggerBackgroundWarming(candidates = []) {
-  // Never spawn background Screener/historical scraping queues inside memory-constrained cloud containers
-  if (process.env.RENDER) return;
+  // Never spawn background Screener/historical scraping queues inside Render containers or node:test runs
+  if (process.env.RENDER || process.env.NODE_TEST_CONTEXT) return;
   for (const c of candidates) {
     if (_backgroundQueue.length >= 30) break;
     if (c?.symbol && !_attemptedWarmingSymbols.has(c.symbol) && !_backgroundQueue.some(q => q.symbol === c.symbol)) {
@@ -97,7 +97,7 @@ function triggerBackgroundWarming(candidates = []) {
 }
 
 async function processNextWarmingItem() {
-  if (process.env.RENDER || _isWarmingInProgress || _backgroundQueue.length === 0) return;
+  if (process.env.RENDER || process.env.NODE_TEST_CONTEXT || _isWarmingInProgress || _backgroundQueue.length === 0) return;
   _isWarmingInProgress = true;
 
   try {
@@ -122,6 +122,7 @@ async function processNextWarmingItem() {
     _isWarmingInProgress = false;
     if (_backgroundQueue.length > 0) {
       _warmingTimeout = setTimeout(processNextWarmingItem, 1500);
+      if (_warmingTimeout?.unref) _warmingTimeout.unref();
     } else {
       if (_warmingUpdatedCount > 0) {
         _warmingUpdatedCount = 0;

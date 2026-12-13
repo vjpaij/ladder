@@ -148,6 +148,14 @@ const SCREENER_SEARCH_ALIASES = {
   'JBCHEPHARM': 'TORNTPHARM'
 };
 
+export function resolveScreenerRowKey(rawKey = '', { includeEps = false } = {}) {
+  const normalized = String(rawKey).replace(/&nbsp;/g, ' ').replace(/\+/g, '').trim();
+  if (/^(Sales|Revenue)(\s*\+)?$/i.test(normalized)) return 'Sales';
+  if (/^Net\s+Profit(\s*\+)?$/i.test(normalized)) return 'Net Profit';
+  if (includeEps && /EPS\s+in\s+Rs/i.test(normalized)) return 'EPS in Rs';
+  return normalized;
+}
+
 /**
  * Fetch fundamentals for a single company from Screener.in with fallback to asset_metadata
  */
@@ -213,9 +221,7 @@ export async function fetchCompanyFundamentals(symbol, { forceRefresh = false } 
       for (const tr of trs) {
         const text = tr.replace(/<[^>]+>/g, '|').split('|').map(s => s.trim()).filter(Boolean);
         if (text.length >= 2) {
-          const rawKey = text[0].replace(/&nbsp;/g, ' ').replace(/\+/g, '').trim();
-          const cleanKey = (rawKey.startsWith('Sales') || rawKey.startsWith('Revenue')) ? 'Sales' :
-                           rawKey.split(' ')[0] === 'Net' && rawKey.includes('Profit') ? 'Net Profit' : rawKey;
+          const cleanKey = resolveScreenerRowKey(text[0], { includeEps: false });
           const values = text.slice(1)
             .filter(v => v !== '+')
             .map(v => Number(v.replace(/,/g, '').replace(/%/g, '')) || 0);
@@ -247,10 +253,7 @@ export async function fetchCompanyFundamentals(symbol, { forceRefresh = false } 
       for (const tr of trs) {
         const text = tr.replace(/<[^>]+>/g, '|').split('|').map(s => s.trim()).filter(Boolean);
         if (text.length >= 2) {
-          const rawKey = text[0].replace(/&nbsp;/g, ' ').replace(/\+/g, '').trim();
-          const cleanKey = (rawKey.startsWith('Sales') || rawKey.startsWith('Revenue')) ? 'Sales' :
-                           rawKey.split(' ')[0] === 'Net' && rawKey.includes('Profit') ? 'Net Profit' :
-                           rawKey.includes('EPS') ? 'EPS in Rs' : rawKey;
+          const cleanKey = resolveScreenerRowKey(text[0], { includeEps: true });
           const values = text.slice(1)
             .filter(v => v !== '+')
             .map(v => Number(v.replace(/,/g, '').replace(/%/g, '')) || 0);

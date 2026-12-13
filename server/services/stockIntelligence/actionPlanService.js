@@ -23,40 +23,14 @@ import { validateAndHealStockData } from './dataIntegrityValidator.js';
 import { getTodayIST } from '../marketCalendar.js';
 import { buildCanonicalLivePriceMap, liveQuoteCache, resolveHoldingPrice } from '../priceEngine.js';
 import { getIntelligenceConfig, pruneActiveStopLosses } from './repository.js';
-import { resolveEquitySector } from './buyAnalysisService.js';
+import { evaluateExtensionState, resolveEquitySector } from './buyAnalysisService.js';
 import { BUY_ANALYSIS_RULE_VERSION } from '../../routes/buyAnalysis.js';
 import { calculateMarketOpportunity } from './marketOpportunityEngine.js';
 import { resolveCanonicalBaseSymbol } from './symbolAliasService.js';
 import { loadScreenerBundleMap } from './screenerFundamentalsProvider.js';
 
-export const ACTION_PLAN_RULE_VERSION = 'v8.5.5';
-
-export function evaluateExtensionState({
-  cmp = 0,
-  sma30w = 0,
-  ema50 = 0,
-  peRatio = null,
-  stance = '',
-  extAbove30w = null,
-  pctFromEma50 = null
-} = {}) {
-  const c = Number(cmp) || 0;
-  const s30 = Number(sma30w) || 0;
-  const e50 = Number(ema50) || 0;
-  const pe = Number(peRatio) || 0;
-
-  const computed30w = s30 > 0 && c > 0 ? Math.round((((c / s30) - 1) * 100) * 10) / 10 : null;
-  const computed50e = e50 > 0 && c > 0 ? Math.round((((c / e50) - 1) * 100) * 10) / 10 : null;
-  const ext30w = computed30w !== null ? computed30w : (Number.isFinite(Number(extAbove30w)) ? Number(extAbove30w) : null);
-  const ext50e = computed50e !== null ? computed50e : (Number.isFinite(Number(pctFromEma50)) ? Number(pctFromEma50) : null);
-
-  const isExtended = (ext30w !== null && ext30w > 35)
-    || (ext50e !== null && ext50e > 16)
-    || (pe > 80 && ext30w !== null && ext30w > 25)
-    || stance === 'EXTENDED_RUNNER';
-
-  return { ext30w, ext50e, isExtended };
-}
+export const ACTION_PLAN_RULE_VERSION = 'v8.5.6';
+export { evaluateExtensionState };
 
 export function buildActionPlanCsv(plan = {}) {
   const rows = [[
@@ -353,6 +327,18 @@ export async function computeActionPlanBase({
     if (mcap > 0 && mcap < 1000) return false;
     if (mcap > 0 && mcap < minMcapFloor && mps < 90 && !x.isIpo) return false;
     if (x.buySignal === 'AVOID') return false;
+    const extCheck = evaluateExtensionState({
+      cmp,
+      sma30w: x.sma30w ?? x.executiveStrategy?.sma30w,
+      ema50: x.ema50 ?? x.executiveStrategy?.ema50,
+      peRatio: x.peRatio ?? x.executiveStrategy?.peRatio,
+      stance: x.executiveStrategy?.stance,
+      extAbove30w: x.extAbove30w ?? x.executiveStrategy?.extAbove30w,
+      pctFromEma50: x.pctFromEma50 ?? x.pctAboveEma50 ?? x.executiveStrategy?.extAbove50e
+    });
+    const patVal = Number(x.yoyPatGrowthPct);
+    const hasWeakEarnings = Number(x.fundamentalScore) < 65 && (!Number.isFinite(patVal) || patVal < 15);
+    if (!x.inPortfolio && extCheck.isExtended && hasWeakEarnings) return false;
     return true;
   };
 
@@ -799,12 +785,19 @@ export async function computeActionPlanBase({
     const isTurnaround = tags.some(t => t.tag === 'TURNAROUND_CATALYST');
 
     const mps = Number(x.mps ?? x.multibaggerProbabilityScore ?? x.compositeScore ?? composite);
+    const rs6mVal = Number(x.rsScore) || 0;
+    const yoyPatVal = Number(x.yoyPatGrowthPct);
+    const hasFreshSweetSpot = !isOwned && !extState.isExtended
+      && extState.ext50e !== null && extState.ext50e <= 14
+      && rs6mVal >= 15 && rs6mVal <= 85
+      && (Boolean(x.isFreshSweetSpot) || (Number.isFinite(yoyPatVal) && yoyPatVal >= 20));
+    const oppMps = Number(x.opportunityScore ?? Math.max(0, Math.min(100, mps + (hasFreshSweetSpot ? 8 : (extState.ext30w !== null && extState.ext30w > 45 ? -5 : 0)))));
     const isPrime = (mps >= 80) || isTurnaround;
     const sizing = calculateDynamicConvictionAllocation(x, isOwned, heldQty, holdingObj);
     const targetShares = sizing.alloc > 0 && cmp > 0
       ? (isOwned ? Math.max(1, Math.floor(sizing.alloc / cmp)) : Math.max(1, Math.round(sizing.alloc / cmp)))
       : 0;
-    const targetAmount = targetShares * cmp;
+    const targetAmount = round2(targetShares * cmp);
 
     // M6 Initial & Blended-Cost Stop Parity:
     // Unproven fresh entries anchor 100% to -10% Flash Stop (-8% Friday Close).
@@ -822,20 +815,22 @@ export async function computeActionPlanBase({
     }
     const slPct = cmp > 0 && sl > 0 ? round2(((sl - cmp) / cmp) * 100) : -10.0;
 
-    // Priority Rank Score (Balanced Multibagger Probability Engine):
-    // Prevents existing positions or speculative turnarounds from blockading explosive MPS 95+ leaders.
-    let priorityRank = mps;
-    if (mps >= 95) {
+    // Priority Rank Score (Canonical Fresh Stage-2 & Multibagger Opportunity Engine):
+    // Mirrors buyAnalysisService.opportunityScore (+8 Fresh Stage-2 Sweet Spot) so non-extended early leaders lead Immediate Buys.
+    let priorityRank = oppMps;
+    if (oppMps >= 95 && !extState.isExtended) {
       priorityRank += 1000;
+    } else if (oppMps >= 95) {
+      priorityRank += 850;
     } else if (isInProfit && mps >= 85) {
       priorityRank += 850;
     } else if (isTurnaround && mps >= 80) {
       priorityRank += 800;
-    } else if (!isOwned && mps >= 90) {
+    } else if (!isOwned && oppMps >= 90) {
       priorityRank += 750;
     } else if (isInProfit && mps >= 75) {
       priorityRank += 650;
-    } else if (!isOwned && mps >= 80) {
+    } else if (!isOwned && oppMps >= 80) {
       priorityRank += 550;
     } else if (isTurnaround) {
       priorityRank += 400;
@@ -852,14 +847,16 @@ export async function computeActionPlanBase({
       priorityRank += 75;
     }
 
-    // 100%+ 1-Year Multibagger Runway Calibration (Empirical 1,423-Stock NSE Study):
-    // Small/Mid-caps (₹1k–₹35k Cr) delivered ~8x higher 100% 1Y hit rate (6.3% vs 0.8%) than >=₹85k Cr Large-caps.
-    // Extended Large-caps (>=₹85k Cr after >+75% 6M run) suffered 0% +50% hit rate and 87.5% stop-outs in 6M.
     const mcapVal = Number(x.marketCapCr) || 0;
-    const rs6mVal = Number(x.rsScore) || 0;
+    if (hasFreshSweetSpot) {
+      priorityRank += 120;
+    } else if (!isOwned && extState.ext30w !== null && extState.ext30w > 45) {
+      priorityRank -= 120;
+    }
+
     if (mcapVal >= 85000 && rs6mVal > 75) {
       priorityRank -= 150;
-    } else if (mcapVal >= 1000 && mcapVal <= 35000 && mps >= 80) {
+    } else if (mcapVal >= 1000 && mcapVal <= 35000 && oppMps >= 80) {
       priorityRank += 50;
     }
 

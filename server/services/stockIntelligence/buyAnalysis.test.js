@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { computeFundamentalScore } from './fundamentalScorer.js';
+import { computeFundamentalScore, resolveNormalizedAnnualSales } from './fundamentalScorer.js';
+import { resolveScreenerRowKey } from './screenerFundamentalsProvider.js';
 import { applyChartinkFilter, addToWatchlist, removeFromWatchlist, loadWatchlist } from './buyUniverseProvider.js';
 import { buildSipPlan, shouldGenerateSipPlan } from './sipPositionBuilder.js';
 import { computeEarningsCatalyst } from './earningsCatalystService.js';
@@ -229,5 +230,131 @@ test('Sector Resolver: does not misclassify Capital Goods into Pharma via "api" 
 
   const pharmaSec = resolveCanonicalSector({ sector: 'Pharmaceuticals & API Manufacturing' }, 'Test Pharma Ltd', 'TESTPHARMA');
   assert.equal(pharmaSec, 'Pharmaceuticals & Biotechnology');
+});
+
+test('Screener Parser & Scorer: prevents "Sales growth %" from corrupting Sales and reconstructs legacy YoY % series', () => {
+  assert.equal(resolveScreenerRowKey('Sales +'), 'Sales');
+  assert.equal(resolveScreenerRowKey('Revenue&nbsp;+'), 'Sales');
+  assert.equal(resolveScreenerRowKey('Sales growth %'), 'Sales growth %');
+  assert.equal(resolveScreenerRowKey('Net Profit +'), 'Net Profit');
+  assert.equal(resolveScreenerRowKey('Net Profit Margin %'), 'Net Profit Margin %');
+
+  // Legacy corrupted FILATEX-style array where annualSales contains YoY % growth rates while quarterlySales is ~₹4,200 Cr TTM
+  const reconstructed = resolveNormalizedAnnualSales([-11, -3, 0, -1, -2, 5], [1040, 1060, 1050, 1070, 1080]);
+  assert.ok(reconstructed.length === 6 && reconstructed[0] === 100);
+  const scoreResult = computeFundamentalScore({
+    status: 'AVAILABLE',
+    annualSales: [-11, -3, 0, -1, -2, 5],
+    annualPat: [120, 118, 115, 130],
+    annualEps: [4.2, 4.1, 4.0, 4.5],
+    quarterlySales: [1040, 1060, 1050, 1070, 1080],
+    quarterlyPat: [30, 32, 31, 33, 34],
+    yoyPatGrowthPct: 10.4,
+    roePct: 12.9,
+    rocePct: 14.5,
+    debtToEquity: 0.45,
+    promoterPledgePct: 0
+  });
+  assert.ok(scoreResult.score < 65, `Flat-sales/slow-PAT profile must score < 65, got ${scoreResult.score}`);
+  assert.equal(scoreResult.breakdown.yoySalesGrowth.pts, 0);
+  assert.equal(scoreResult.breakdown.salesDoubling.pts, 0);
+});
+
+test('Buy Analysis Engine: downgrades extended low-earnings spike (FILATEX pattern) to WATCH and ranks Fresh Stage-2 Ignition ahead of parabolic extended runner', () => {
+  const start = new Date('2024-01-01T00:00:00Z');
+  const priceHistory = { EXTSPIKE: {}, FRESHRUN: {}, PARABOLIC: {} };
+
+  // Build ~140 trading days (~28w+ / 200d+) using weekdays so 30w-SMA & 50-EMA populate cleanly
+  for (let i = 0; i < 260; i++) {
+    const d = new Date(start.getTime() + i * 24 * 3600000);
+    if (d.getUTCDay() === 0 || d.getUTCDay() === 6) continue;
+    const iso = d.toISOString().slice(0, 10);
+    // EXTSPIKE: flat base around 55 then vertical spike to 116 (>40% above 30w-SMA)
+    priceHistory.EXTSPIKE[iso] = i < 200 ? 55 : Number((55 + (i - 200) * 1.03).toFixed(2));
+    // FRESHRUN: steady accumulation 100 -> 130, tight near 50-EMA (<=10% vs 50-EMA, ~18% vs 30w-SMA)
+    priceHistory.FRESHRUN[iso] = Number((100 + i * 0.14).toFixed(2));
+    // PARABOLIC: flat 100 then steep spike to 195 (>45% vs 30w-SMA)
+    priceHistory.PARABOLIC[iso] = i < 210 ? 100 : Number((100 + (i - 210) * 1.9).toFixed(2));
+  }
+
+  const today = Object.keys(priceHistory.EXTSPIKE).sort().at(-1);
+  const holdings = [
+    { id: 'h-ext', symbol: 'EXTSPIKE', name: 'Exhausted Spike Ltd', category_id: 'in_stocks', current_price: priceHistory.EXTSPIKE[today], quantity: 0 },
+    { id: 'h-fresh', symbol: 'FRESHRUN', name: 'Fresh Runway Ltd', category_id: 'in_stocks', current_price: priceHistory.FRESHRUN[today], quantity: 1 },
+    { id: 'h-para', symbol: 'PARABOLIC', name: 'Parabolic Leader Ltd', category_id: 'in_stocks', current_price: priceHistory.PARABOLIC[today], quantity: 1 }
+  ];
+
+  const fundamentalsCache = {
+    EXTSPIKE: {
+      status: 'AVAILABLE',
+      marketCapCr: 5200,
+      annualSales: [0, -1, -2, 5],
+      annualPat: [110, 112, 115, 127],
+      annualEps: [2.5, 2.6, 2.7, 2.95],
+      quarterlySales: [1040, 1060, 1050, 1070, 1080],
+      quarterlyPat: [30, 31, 30, 32, 33],
+      yoyPatGrowthPct: 10.4,
+      roePct: 12.9,
+      rocePct: 14.5,
+      debtToEquity: 0.45,
+      promoterPledgePct: 0,
+      peRatio: 38
+    },
+    FRESHRUN: {
+      status: 'AVAILABLE',
+      marketCapCr: 8500,
+      annualSales: [1000, 1300, 1750, 2400],
+      annualPat: [100, 145, 210, 305],
+      annualEps: [10, 14.5, 21, 30.5],
+      quarterlySales: [500, 560, 620, 680, 760],
+      quarterlyPat: [55, 65, 76, 88, 102],
+      yoyPatGrowthPct: 45,
+      roePct: 26,
+      rocePct: 30,
+      debtToEquity: 0.05,
+      promoterPledgePct: 0,
+      peRatio: 28
+    },
+    PARABOLIC: {
+      status: 'AVAILABLE',
+      marketCapCr: 8500,
+      annualSales: [1000, 1300, 1750, 2400],
+      annualPat: [100, 145, 210, 305],
+      annualEps: [10, 14.5, 21, 30.5],
+      quarterlySales: [500, 560, 620, 680, 760],
+      quarterlyPat: [55, 65, 76, 88, 102],
+      yoyPatGrowthPct: 45,
+      roePct: 26,
+      rocePct: 30,
+      debtToEquity: 0.05,
+      promoterPledgePct: 0,
+      peRatio: 42
+    }
+  };
+
+  const analyses = buildBuyAnalyses(
+    [
+      { symbol: 'EXTSPIKE', name: 'Exhausted Spike Ltd', source: 'NSE500', inPortfolio: false },
+      { symbol: 'FRESHRUN', name: 'Fresh Runway Ltd', source: 'Portfolio', inPortfolio: true },
+      { symbol: 'PARABOLIC', name: 'Parabolic Leader Ltd', source: 'Portfolio', inPortfolio: true }
+    ],
+    priceHistory,
+    fundamentalsCache,
+    {},
+    {},
+    { today }
+  );
+
+  const ext = analyses.find(a => a.symbol === 'EXTSPIKE');
+  const fresh = analyses.find(a => a.symbol === 'FRESHRUN');
+  const para = analyses.find(a => a.symbol === 'PARABOLIC');
+
+  assert.ok(ext, 'EXTSPIKE should be evaluated');
+  assert.equal(ext.buySignal, 'WATCH', `Exhausted low-growth spike must be downgraded to WATCH, got ${ext.buySignal}`);
+
+  assert.ok(fresh && para, 'Both FRESHRUN and PARABOLIC should be evaluated');
+  assert.equal(fresh.isFreshSweetSpot, true, 'FRESHRUN tight Stage-2 breakout should earn isFreshSweetSpot');
+  assert.ok(fresh.qualitativeTags.some(t => t.tag === 'FRESH_IGNITION'), 'FRESHRUN should display FRESH_IGNITION tag');
+  assert.equal(para.isExtended, true, 'PARABOLIC should be flagged isExtended');
 });
 

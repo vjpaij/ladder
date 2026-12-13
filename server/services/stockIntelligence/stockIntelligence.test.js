@@ -1010,3 +1010,34 @@ test('Rule 19: Market Opportunity Engine enforces 85% Prime Strike / 50% Extende
   assert.ok(plan.summary.totalImmediateBuyValue <= plan.summary.dailyDeploymentCap, 'Immediate buy value must strictly respect dynamicDeploymentCap');
   assert.ok(plan.summary.unallocatedCashBuffer >= plan.summary.totalPurchasingPower * 0.14, 'Must retain tactical dry powder (>= 15% in Strike, ~50% in Staggered)');
 });
+
+test('Rule 20: Excludes FILATEX-style exhausted low-growth spikes, reconstructs Screener sales, and prioritizes Fresh Stage-2 runway', async () => {
+  const { runBuyAnalysisEngine, BUY_ANALYSIS_RULE_VERSION } = await import('../../routes/buyAnalysis.js');
+  const { ACTION_PLAN_RULE_VERSION, generateActionPlan } = await import('./actionPlanService.js');
+  const { computeFundamentalScore } = await import('./fundamentalScorer.js');
+  const { loadScreenerBundleMap } = await import('./screenerFundamentalsProvider.js');
+  const { warmCache } = await import('../../db.js');
+  await warmCache();
+
+  // 1. Live Screener FILATEX profile must not score fake 81/100 Grade A due to 'Sales growth %' collision
+  const bundle = loadScreenerBundleMap();
+  if (bundle?.FILATEX) {
+    const filatexFund = computeFundamentalScore(bundle.FILATEX);
+    assert.ok(filatexFund.score < 68, `FILATEX fundamental score (${filatexFund.score}) must reflect flat ~0.6% 3Y sales CAGR, not bogus turnaround`);
+  }
+
+  // 2. Forced Buy Analysis rebuild with v8.5.6 must keep FILATEX out of STRONG_BUY/BUY and stamp ruleVersion
+  const buyPayload = await runBuyAnalysisEngine({ forceRefresh: true });
+  assert.equal(buyPayload.ruleVersion, BUY_ANALYSIS_RULE_VERSION);
+  const filatexBuy = (buyPayload.analyses || []).find(a => a.symbol === 'FILATEX');
+  if (filatexBuy) {
+    assert.ok(!['STRONG_BUY', 'BUY'].includes(filatexBuy.buySignal), `FILATEX exhausted low-growth spike must not signal ${filatexBuy.buySignal}`);
+    assert.ok(filatexBuy.latestPriceAgeDays <= 5, `FILATEX price must stay fresh (<= 5d old), got ${filatexBuy.latestPriceAgeDays}d (${filatexBuy.lastPriceDate})`);
+  }
+
+  // 3. Action Plan v8.5.6 must also exclude FILATEX from immediateBuys & queued actionable buys
+  const plan = await generateActionPlan({ userId: 'vijaypaij@gmail.com', forceRefresh: true });
+  assert.equal(plan.ruleVersion, ACTION_PLAN_RULE_VERSION);
+  const filatexImmediate = (plan.immediateBuys || []).find(b => b.symbol === 'FILATEX');
+  assert.equal(filatexImmediate, undefined, 'FILATEX must NOT appear in immediateBuys');
+});

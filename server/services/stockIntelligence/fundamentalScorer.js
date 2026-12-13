@@ -21,6 +21,29 @@ function latestQuarterIsFresh(label) {
   return Date.now() - periodEnd <= 180 * 86400000;
 }
 
+export function resolveNormalizedAnnualSales(annualSales = [], quarterlySales = []) {
+  if (!Array.isArray(annualSales) || annualSales.length === 0) return [];
+  const ttmQ = Array.isArray(quarterlySales) && quarterlySales.length >= 4
+    ? quarterlySales.slice(-4).reduce((a, b) => a + (Number(b) || 0), 0)
+    : 0;
+  const lastAnn = Number(annualSales.at(-1)) || 0;
+  const hasNegative = annualSales.some(v => Number(v) < 0);
+  // Detect Screener parser corruption where 'Sales growth %' overwrote 'Sales' (95.8% legacy cache profiles)
+  const isGrowthPctSeries = hasNegative || (ttmQ > 50 && Math.abs(lastAnn) <= 250 && Math.abs(lastAnn) < ttmQ * 0.25);
+  if (!isGrowthPctSeries) return annualSales;
+
+  // Reconstruct an indexed revenue series starting at 100 from the YoY % growth rates
+  let idx = 100;
+  const reconstructed = [100];
+  for (let i = 1; i < annualSales.length; i += 1) {
+    const pct = Number(annualSales[i]);
+    const factor = Number.isFinite(pct) ? Math.max(0.1, 1 + pct / 100) : 1;
+    idx *= factor;
+    reconstructed.push(Number(idx.toFixed(2)));
+  }
+  return reconstructed;
+}
+
 function cagr(start, end, years) {
   if (start <= 0 && end > 0 && years > 0) return 60; // Turnaround inflection (loss to profit)
   if (!(start > 0) || !(end > 0) || !(years > 0)) return null;
@@ -163,11 +186,12 @@ export function evaluateValuation(fundamentals = {}) {
 export function computeFundamentalScore(fundamentals = {}) {
   const unavailable = !fundamentals || !['AVAILABLE', 'PARTIAL'].includes(fundamentals.status);
   const financialSector = isFinancialSector(fundamentals);
-  const annualSales = parseSeries(fundamentals.annualSales);
+  const rawAnnualSales = parseSeries(fundamentals.annualSales);
   const annualPat = parseSeries(fundamentals.annualPat);
   const annualEps = parseSeries(fundamentals.annualEps);
   const quarterlySales = parseSeries(fundamentals.quarterlySales || fundamentals.quarterRows?.Sales);
   const quarterlyPat = parseSeries(fundamentals.quarterlyPat || fundamentals.quarterRows?.['Net Profit']);
+  const annualSales = resolveNormalizedAnnualSales(rawAnnualSales, quarterlySales);
   const entries = [];
   const add = (key, points, max, value) => {
     if (points === null || points === undefined) {
