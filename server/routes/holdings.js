@@ -47,6 +47,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const router = express.Router();
+const _detailRecentHealCache = new Map();
+const DETAIL_RECENT_HEAL_TTL_MS = 5 * 60 * 1000;
 
 // -------------------------------------------------------------
 // Holdings List API
@@ -849,9 +851,18 @@ router.get('/holding/:holdingId/detail', authenticateToken, async (req, res) => 
                        historicalPricesCache[`${cleanSym}.NS`] || 
                        historicalPricesCache[`${cleanSym}.BO`] || {};
       const firstTxDate = txs[0].date;
+      const lastTxDate = txs[txs.length - 1].date;
+      const isExited = (Number(holding.quantity) || 0) <= 0;
+      const prevD = new Date(`${today}T00:00:00Z`);
+      prevD.setUTCDate(prevD.getUTCDate() - 1);
+      const lastCompletedDay = getLastTradingDay(prevD.toISOString().slice(0, 10), holding.category_id === 'us_stocks' ? 'NYSE' : 'NSE');
+      const latestHistDate = Object.keys(histPrices).sort().at(-1) || '';
+      const isStaleRecent = !isExited && (!latestHistDate || latestHistDate < lastCompletedDay)
+        && (Date.now() - (_detailRecentHealCache.get(holding.symbol) || 0) > DETAIL_RECENT_HEAL_TTL_MS);
 
-      // Automatically fetch and cache historical prices if missing or incomplete
-      if (Object.keys(histPrices).length === 0 || !histPrices[firstTxDate]) {
+      // Automatically fetch and cache historical prices if missing, incomplete at start, or lagging completed recent trading days
+      if (Object.keys(histPrices).length === 0 || !histPrices[firstTxDate] || isStaleRecent) {
+        if (isStaleRecent) _detailRecentHealCache.set(holding.symbol, Date.now());
         try {
           const freshPrices = await ensureHistoricalPricesForSymbol(holding.symbol, holding.category_id, firstTxDate);
           if (freshPrices && Object.keys(freshPrices).length > 0) {
@@ -861,8 +872,6 @@ router.get('/holding/:holdingId/detail', authenticateToken, async (req, res) => 
           console.warn(`[Detail API] Auto-fetch historical prices error for ${holding.symbol}:`, e.message);
         }
       }
-      const lastTxDate = txs[txs.length - 1].date;
-      const isExited = (Number(holding.quantity) || 0) <= 0;
       const endLimitStr = isExited ? lastTxDate : today;
 
       let runningQ = 0;

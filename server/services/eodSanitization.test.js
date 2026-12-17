@@ -203,3 +203,32 @@ test('parseCompactedHistoricalPricesStream matches JSON compaction and preserves
     fs.unlinkSync(tmpFile);
   }
 });
+
+test('hasStaleActiveHistoricalPrices detects missed prior trading days on active holdings and skips when current', async () => {
+  const { hasStaleActiveHistoricalPrices } = await import('../routes/search.js');
+  const holdings = [
+    { symbol: 'RADICO', category_id: 'in_stocks', quantity: 23 },
+    { symbol: 'MSFT', category_id: 'us_stocks', quantity: 5 },
+    { symbol: 'EXITED', category_id: 'in_stocks', quantity: 0 }
+  ];
+
+  // Missing Dec 14-16 after weekend Dec 11
+  assert.equal(
+    hasStaleActiveHistoricalPrices(holdings, {
+      RADICO: { '2026-12-11': 4650.4 },
+      MSFT: { '2026-12-16': 422.29 },
+      EXITED: { '2026-11-01': 100 }
+    }, '2026-12-17'),
+    true
+  );
+
+  // Up to date through last completed session Dec 16 -> 0ms no-op
+  assert.equal(
+    hasStaleActiveHistoricalPrices(holdings, {
+      RADICO: { '2026-12-16': 4395 },
+      MSFT: { '2026-12-16': 422.29 },
+      EXITED: { '2026-11-01': 100 }
+    }, '2026-12-17'),
+    false
+  );
+});

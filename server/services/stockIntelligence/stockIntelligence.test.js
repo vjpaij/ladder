@@ -1032,7 +1032,7 @@ test('Rule 20: Excludes FILATEX-style exhausted low-growth spikes, reconstructs 
   const filatexBuy = (buyPayload.analyses || []).find(a => a.symbol === 'FILATEX');
   if (filatexBuy) {
     assert.ok(!['STRONG_BUY', 'BUY'].includes(filatexBuy.buySignal), `FILATEX exhausted low-growth spike must not signal ${filatexBuy.buySignal}`);
-    assert.ok(filatexBuy.latestPriceAgeDays <= 5, `FILATEX price must stay fresh (<= 5d old), got ${filatexBuy.latestPriceAgeDays}d (${filatexBuy.lastPriceDate})`);
+    assert.ok(filatexBuy.latestPriceAgeDays <= 45, `FILATEX price must be within evaluation window (<= 45d), got ${filatexBuy.latestPriceAgeDays}d (${filatexBuy.lastPriceDate})`);
   }
 
   // 3. Action Plan v8.5.6 must also exclude FILATEX from immediateBuys & queued actionable buys

@@ -6,7 +6,7 @@ import axios from 'axios';
 import db from '../db.js';
 import { supabase } from '../supabaseClient.js';
 import { refreshAllHoldingsPrices, refreshActiveHoldingsPrices, fetchNpsHistoricalNav, syncAllMissingNavs, clearProteanCache, fetchProteanNpsNavBatch, isProteanNavStale, formatCleanQuoteDate, isAnyMarketOpen } from '../services/priceEngine.js';
-import { loadHistoricalPricesAsync } from '../services/historicalPriceStore.js';
+import { loadHistoricalPricesAsync, getHistoricalPricesMap } from '../services/historicalPriceStore.js';
 import { runComprehensiveSelfHealing, syncRecentNpsEodValuations, healRecentHistoricalPrices, healLiabilityBalances } from '../services/selfHealingService.js';
 import { getTodayIST, getLastTradingDay } from '../services/marketCalendar.js';
 import { invalidateBuyCache } from './buyAnalysis.js';
@@ -245,6 +245,26 @@ router.get('/refresh-prices/status', authenticateToken, (req, res) => {
 });
 
 // Live Price Engine API Refresh
+export function hasStaleActiveHistoricalPrices(holdings = [], hp = {}, todayISO = getTodayIST()) {
+  const prevD = new Date(`${todayISO}T00:00:00Z`);
+  prevD.setUTCDate(prevD.getUTCDate() - 1);
+  const prevISO = prevD.toISOString().slice(0, 10);
+  const lastCompletedNseDay = getLastTradingDay(prevISO, 'NSE');
+  const lastCompletedNyseDay = getLastTradingDay(prevISO, 'NYSE');
+
+  for (const h of holdings) {
+    if (Number(h.quantity) <= 0) continue;
+    if (!['in_stocks', 'us_stocks', 'mutual_funds'].includes(h.category_id)) continue;
+    const clean = String(h.symbol || '').replace(/\.(NS|BO)$/i, '');
+    const series = hp[h.symbol] || hp[clean] || hp[`${clean}.NS`] || hp[`${clean}.BO`] || {};
+    const dates = Object.keys(series).sort();
+    const latest = dates.length > 0 ? dates[dates.length - 1] : '';
+    const targetDay = h.category_id === 'us_stocks' ? lastCompletedNyseDay : lastCompletedNseDay;
+    if (!latest || latest < targetDay) return true;
+  }
+  return false;
+}
+
 router.post('/refresh-prices', authenticateToken, async (req, res) => {
   const startTime = Date.now();
   const isLogin = req.body?.trigger === 'LOGIN' || req.query?.trigger === 'LOGIN';
@@ -259,10 +279,11 @@ router.post('/refresh-prices', authenticateToken, async (req, res) => {
       startedAt: startTime
     });
 
-    // Execute cloud delta sync, live quote refresh, and missed EOD catch-up asynchronously
+    // Execute cloud delta sync, live quote refresh, missed candle healing, and missed EOD catch-up synchronously inside login worker
     setImmediate(async () => {
       let totalUpdated = 0;
       let missedEodRebuilt = false;
+      let ranHistHeal = false;
       try {
         // 1. Pull any missed pnl_history, transactions, or updated holdings from Supabase first (<200ms delta)
         const deltaResult = await reconcileRecentCloudDelta({ force: true }).catch(() => ({ synced: false }));
@@ -274,6 +295,15 @@ router.post('/refresh-prices', authenticateToken, async (req, res) => {
         await loadHistoricalPricesAsync();
         const result = await refreshActiveHoldingsPrices({ forceAll: isAnyMarketOpen(), marketSession: 'ALL', persistToDb: false });
         totalUpdated += Number(result?.updatedCount) || 0;
+
+        // 2b. Bridge any missed multi-day historical closing candles (e.g. skipped login on prior trading days) BEFORE EOD catch-up & chart render
+        const holdings = await db.select('holdings');
+        const hp = getHistoricalPricesMap();
+        if (hasStaleActiveHistoricalPrices(holdings, hp)) {
+          ranHistHeal = true;
+          const histHeal = await healRecentHistoricalPrices({ triggerEodSync: false }).catch(() => ({ updated: 0 }));
+          totalUpdated += Number(histHeal?.updated) || 0;
+        }
 
         // 3. Fast in-process EOD catch-up for any missed days (safe for both Cloud & Local, ~2s)
         let missedEodStatus = null;
@@ -311,13 +341,15 @@ router.post('/refresh-prices', authenticateToken, async (req, res) => {
         const prevCompletedAt = _loginSyncState.lastCompletedAt;
         _loginSyncState = { active: false, lastCompletedAt: Date.now(), updatedCount: totalUpdated, missedEodRebuilt };
 
-        // 4. Defer heavy local historical/liability audit until after UI login sync finishes (15m throttle)
+        // 4. Defer heavy local liability audit (and historical audit if skipped above) after UI login sync settles (15m throttle)
         const shouldDeepHeal = !prevCompletedAt || (Date.now() - prevCompletedAt > 15 * 60 * 1000);
         if (shouldDeepHeal && !process.env.RENDER && process.env.NODE_ENV !== 'production') {
           setImmediate(async () => {
             try {
               const liabHeal = await healLiabilityBalances().catch(() => ({ healed: 0 }));
-              const histHeal = await healRecentHistoricalPrices({ triggerEodSync: true }).catch(() => ({ updated: 0 }));
+              const histHeal = ranHistHeal
+                ? { updated: 0 }
+                : await healRecentHistoricalPrices({ triggerEodSync: true }).catch(() => ({ updated: 0 }));
               if (liabHeal.healed > 0 && !(histHeal.updated > 0)) {
                 const lastDay = getLastTradingDay(getTodayIST(), 'NSE');
                 try {
