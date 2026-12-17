@@ -4,7 +4,7 @@ import axios from 'axios';
 import YahooFinance from 'yahoo-finance2';
 import { db, initDatabase } from '../server/db.js';
 import { supabase } from '../server/supabaseClient.js';
-import { getLastTradingDay, getTodayIST } from '../server/services/marketCalendar.js';
+import { getLastTradingDay, getTodayIST, isIndianMarketOpen } from '../server/services/marketCalendar.js';
 import { loadScreenerBundleMap } from '../server/services/stockIntelligence/screenerFundamentalsProvider.js';
 import { resolveCanonicalBaseSymbol } from '../server/services/stockIntelligence/symbolAliasService.js';
 
@@ -135,7 +135,13 @@ function getLatestSymbolDate(series) {
 }
 
 async function syncStaleBuyUniverseStocks(historicalData, alreadySyncedSymbols = new Set()) {
-  const targetTradingDay = getLastTradingDay(getTodayIST(), 'NSE');
+  const todayIST = getTodayIST();
+  const marketOpenNow = isIndianMarketOpen();
+  const prevDateObj = new Date(`${todayIST}T00:00:00Z`);
+  prevDateObj.setUTCDate(prevDateObj.getUTCDate() - 1);
+  const targetTradingDay = marketOpenNow
+    ? getLastTradingDay(prevDateObj.toISOString().slice(0, 10), 'NSE')
+    : getLastTradingDay(todayIST, 'NSE');
   const candidateSet = new Set();
 
   // 1. Institutional / mid-cap Screener candidates (>= ₹1,000 Cr)
@@ -192,6 +198,9 @@ async function syncStaleBuyUniverseStocks(historicalData, alreadySyncedSymbols =
       let fresh = await fetchYahooFinanceHistorical(fetchSym, latest || '2024-01-01', range);
       if (Object.keys(fresh).length === 0 && fetchSym.endsWith('.NS')) {
         fresh = await fetchYahooFinanceHistorical(fetchSym.replace('.NS', '.BO'), latest || '2024-01-01', range);
+      }
+      if (marketOpenNow && fresh[todayIST]) {
+        delete fresh[todayIST]; // Never store premature unfinished intraday close as EOD candle
       }
       if (Object.keys(fresh).length > 0) {
         historicalData[clean] = { ...(historicalData[clean] || {}), ...fresh };

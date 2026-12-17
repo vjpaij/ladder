@@ -82,7 +82,7 @@ export function evaluateFreshStage2SweetSpot({
     && rsScore >= 15 && rsScore <= 85
     && (hasYoyPat ? yoyPat >= 20 : Number(fundResult.score) >= 70);
 
-  const isExhaustedLowFund = Boolean(extState.isExtended)
+  const isExhaustedLowFund = (Boolean(extState.isExtended) || Number(rsScore) >= 60)
     && Number(fundResult.score) < 65
     && (!hasYoyPat || yoyPat < 15);
 
@@ -700,7 +700,10 @@ export function buildBuyAnalyses(
       } else if (latestPriceAgeDays <= 45 && sweetSpot.isExhaustedLowFund && (signal === 'STRONG_BUY' || signal === 'BUY')) {
         signal = 'WATCH';
         const patTxt = Number.isFinite(Number(fundamentals.yoyPatGrowthPct)) ? `${fundamentals.yoyPatGrowthPct}%` : 'N/A';
-        reason = `Extended spike (+${extState.ext30w ?? extState.ext50e}% vs 30w/50e) without accelerating earnings (${fundResult.score}/100 fund, PAT ${patTxt}) — weak forward 100% runway from current top; awaiting 50-EMA pullback or profit acceleration.`;
+        const runTxt = extState.isExtended
+          ? `Extended spike (+${extState.ext30w ?? extState.ext50e}% vs 30w/50e)`
+          : `Already surged +${rsScore.toFixed(1)}% in 6M (+${extState.ext30w ?? extState.ext50e}% vs 30w-SMA)`;
+        reason = `${runTxt} without accelerating earnings (${fundResult.score}/100 fund, PAT ${patTxt}) — weak forward 100% runway from current top; awaiting 50-EMA pullback or profit acceleration.`;
         isStrongBuyEligible = false;
       }
       const recentEps = Array.isArray(fundamentals.annualEps) ? fundamentals.annualEps.slice(-4).map(Number) : [];

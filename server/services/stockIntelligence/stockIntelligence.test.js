@@ -1035,9 +1035,29 @@ test('Rule 20: Excludes FILATEX-style exhausted low-growth spikes, reconstructs 
     assert.ok(filatexBuy.latestPriceAgeDays <= 45, `FILATEX price must be within evaluation window (<= 45d), got ${filatexBuy.latestPriceAgeDays}d (${filatexBuy.lastPriceDate})`);
   }
 
-  // 3. Action Plan v8.5.6 must also exclude FILATEX from immediateBuys & queued actionable buys
+  // 3. Action Plan v8.5.6+ must also exclude FILATEX from immediateBuys & queued actionable buys
   const plan = await generateActionPlan({ userId: 'vijaypaij@gmail.com', forceRefresh: true });
   assert.equal(plan.ruleVersion, ACTION_PLAN_RULE_VERSION);
   const filatexImmediate = (plan.immediateBuys || []).find(b => b.symbol === 'FILATEX');
   assert.equal(filatexImmediate, undefined, 'FILATEX must NOT appear in immediateBuys');
+});
+
+test('Rule 21: Multi-Buy 55% Split distributes Strike/Staggered budget across >= 2 top fresh Strong Buys without 45% starvation cliff', async () => {
+  const { generateActionPlan } = await import('./actionPlanService.js');
+  const { warmCache } = await import('../../db.js');
+  await warmCache();
+
+  // Check both larger ₹8.4L external cash (user screenshot scale) and ₹2L external cash
+  for (const cash of [200000, 840000]) {
+    const plan = await generateActionPlan({ userId: 'vijaypaij@gmail.com', externalCashBudget: cash, forceRefresh: false });
+    const cap = plan.summary?.dailyDeploymentCap || 0;
+    const buys = plan.immediateBuys || [];
+    if (cap >= 200000) {
+      assert.ok(buys.length >= 2, `With ₹${cap} deployment cap, expected >= 2 diversified Strong Buys instead of 1-stock concentration, got ${buys.length} (${buys.map(b => b.symbol).join(', ')})`);
+      const maxPerOrderAllowed = cap * 0.55;
+      for (const b of buys) {
+        assert.ok(b.actionValue <= maxPerOrderAllowed + b.cmp, `Single buy ${b.symbol} (₹${b.actionValue}) must not exceed 55% daily order cap (₹${maxPerOrderAllowed.toFixed(0)})`);
+      }
+    }
+  }
 });
