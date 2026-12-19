@@ -237,8 +237,9 @@ export default function HoldingDetailModal({ holding, onClose, onRefresh }) {
       }
     } catch (err) {
       const status = err.response?.status;
-      if (isInitial && retryCount < 2 && (!status || status === 502 || status === 503 || status === 504)) {
-        setTimeout(() => fetchDetail(true, retryCount + 1), 1500 * (retryCount + 1));
+      if (isInitial && retryCount < 2 && (!status || status === 429 || status === 502 || status === 503 || status === 504)) {
+        const delayMs = status === 429 ? 2000 * (retryCount + 1) : 1500 * (retryCount + 1);
+        setTimeout(() => fetchDetail(true, retryCount + 1), delayMs);
         return;
       }
       if (isInitial) {
@@ -251,8 +252,11 @@ export default function HoldingDetailModal({ holding, onClose, onRefresh }) {
   useEffect(() => {
     if (!holding?.id) return;
     fetchDetail(true);
-    // Periodic refresh while modal is open (every 15s for live active quote tracking)
-    const pollTimer = setInterval(() => fetchDetail(false), 15000);
+    // Periodic refresh while modal is open (60s per Rule 19, paused when tab is hidden)
+    const pollTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      fetchDetail(false);
+    }, 60000);
 
     return () => {
       clearInterval(pollTimer);
@@ -344,8 +348,8 @@ export default function HoldingDetailModal({ holding, onClose, onRefresh }) {
         await axios.put(`/api/transactions/${txId}`, payload);
       } catch (firstErr) {
         const status = firstErr?.response?.status;
-        if (status === 502 || status === 503 || status === 504) {
-          await new Promise((resolve) => setTimeout(resolve, 1500));
+        if (status === 429 || status === 502 || status === 503 || status === 504) {
+          await new Promise((resolve) => setTimeout(resolve, status === 429 ? 2000 : 1500));
           await axios.put(`/api/transactions/${txId}`, payload);
         } else {
           throw firstErr;
