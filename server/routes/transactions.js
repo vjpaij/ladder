@@ -84,8 +84,15 @@ router.delete('/transactions/:id', authenticateToken, async (req, res) => {
 
     triggerEodRebuildIfPastDate(txs[0].date);
 
-    scheduleAutoSyncFromPortfolio();
-    invalidateAllPortfolioCaches({ includeTransactions: true, includeBuyAnalysis: true, includeStockIntelligence: true, includeBenchmark: true });
+    const isLiabilityTx = Boolean(txs[0].liability_id);
+    if (!isLiabilityTx) {
+      scheduleAutoSyncFromPortfolio();
+    }
+    invalidateAllPortfolioCaches({
+      includeBuyAnalysis: !isLiabilityTx,
+      includeStockIntelligence: !isLiabilityTx,
+      includeBenchmark: !isLiabilityTx
+    });
 
     res.json({ success: true, message: 'Transaction deleted and holding position automatically recalculated.' });
   } catch (err) {
@@ -164,8 +171,15 @@ router.put('/transactions/:id', authenticateToken, async (req, res) => {
     }
     triggerEodRebuildIfPastDate(updates.date || txs[0].date);
 
-    scheduleAutoSyncFromPortfolio();
-    invalidateAllPortfolioCaches({ includeTransactions: true, includeBuyAnalysis: true, includeStockIntelligence: true, includeBenchmark: true });
+    const isLiabilityTx = Boolean(txs[0].liability_id || updates.liability_id);
+    if (!isLiabilityTx) {
+      scheduleAutoSyncFromPortfolio();
+    }
+    invalidateAllPortfolioCaches({
+      includeBuyAnalysis: !isLiabilityTx,
+      includeStockIntelligence: !isLiabilityTx,
+      includeBenchmark: !isLiabilityTx
+    });
 
     res.json({ success: true, message: 'Transaction updated and holding position automatically recalculated.' });
   } catch (err) {

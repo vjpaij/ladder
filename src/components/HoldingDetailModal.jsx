@@ -340,14 +340,28 @@ export default function HoldingDetailModal({ holding, onClose, onRefresh }) {
           notes: editForm.notes || ''
         };
       }
-      await axios.put(`/api/transactions/${txId}`, payload);
+      try {
+        await axios.put(`/api/transactions/${txId}`, payload);
+      } catch (firstErr) {
+        const status = firstErr?.response?.status;
+        if (status === 502 || status === 503 || status === 504) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          await axios.put(`/api/transactions/${txId}`, payload);
+        } else {
+          throw firstErr;
+        }
+      }
       setEditingTxId(null);
       setEditForm({});
       await fetchDetail(false);
       if (holding?.category_id === 'loans') setAmortRefreshTick(t => t + 1);
       if (onRefresh) await onRefresh();
     } catch (err) {
-      showError('Error updating transaction: ' + (err.response?.data?.error || err.message));
+      const status = err?.response?.status;
+      const msg = (status === 502 || status === 503 || status === 504)
+        ? `Server temporarily unavailable (${status}). Please retry in a few seconds.`
+        : (err.response?.data?.error || err.message);
+      showError('Error updating transaction: ' + msg);
     } finally {
       setTxActionLoading(null);
     }
