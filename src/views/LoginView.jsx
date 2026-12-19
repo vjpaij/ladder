@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import { Eye, EyeOff, Loader2 } from 'lucide-react';
 import { useThemeAuth } from '../context/ThemeAuthContext';
+import { extractErrorMessage } from '../utils/extractErrorMessage';
 import logoImg from '../assets/logo.png';
 
 export default function LoginView() {
@@ -50,6 +51,19 @@ export default function LoginView() {
     }
 
     setIsSubmitting(true);
+    const postWithTransientRetry = async (endpoint, payload) => {
+      try {
+        return await axios.post(endpoint, payload, { timeout: 25000 });
+      } catch (firstErr) {
+        const status = firstErr?.response?.status;
+        const code = firstErr?.response?.data?.code;
+        const isTransient = status === 502 || status === 503 || status === 504 || code === 'BACKEND_UNAVAILABLE';
+        if (!isTransient) throw firstErr;
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        return await axios.post(endpoint, payload, { timeout: 25000 });
+      }
+    };
+
     try {
       if (isChangingPassword) {
         const payload = {
@@ -57,7 +71,7 @@ export default function LoginView() {
           currentPassword,
           newPassword: password
         };
-        const response = await axios.post('/api/auth/change-password', payload);
+        const response = await postWithTransientRetry('/api/auth/change-password', payload);
         setSuccess('Password updated successfully! Logging you in...');
         setTimeout(() => {
           login(response.data.token, response.data.user);
@@ -67,16 +81,25 @@ export default function LoginView() {
         const payload = isRegistering 
           ? { name: name.trim(), email: email.trim(), password } 
           : { email: email.trim(), password };
-        const response = await axios.post(endpoint, payload);
+        const response = await postWithTransientRetry(endpoint, payload);
         login(response.data.token, response.data.user);
       }
     } catch (err) {
+      const status = err?.response?.status;
       if (!err.response) {
-        setError('Unable to connect to server. Please verify the backend is running.');
-      } else if (err.response.status === 502 || err.response.status === 503 || err.response.status === 504) {
-        setError('Server is spinning up (free cloud container wake-up). Please wait 15-20 seconds and click Enter again.');
+        setError(
+          err.code === 'ECONNABORTED'
+            ? 'Login request timed out. Please verify the backend is responsive and try again.'
+            : 'Unable to connect to server. Please verify the backend is running.'
+        );
+      } else if (status === 502 || status === 503 || status === 504 || err.response?.data?.code === 'BACKEND_UNAVAILABLE') {
+        setError('Server is starting up or temporarily unavailable. Please wait a few seconds and try again.');
+      } else if (status >= 500) {
+        setError(extractErrorMessage(err, `Server error while signing in (HTTP ${status}). Please try again in a moment.`));
+      } else if (status === 401 || status === 403) {
+        setError(extractErrorMessage(err, 'Invalid email or password.'));
       } else {
-        setError(err.response?.data?.error || 'Authentication failed. Please check your credentials.');
+        setError(extractErrorMessage(err, `Unable to complete request (HTTP ${status || 'error'}). Please try again.`));
       }
     } finally {
       setIsSubmitting(false);

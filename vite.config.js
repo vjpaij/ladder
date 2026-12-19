@@ -20,6 +20,16 @@ export default defineConfig({
       '/api': {
         target: 'http://127.0.0.1:5000',
         changeOrigin: true,
+        configure: (proxy) => {
+          proxy.on('error', (_err, _req, res) => {
+            if (!res || res.headersSent || res.writableEnded) return;
+            res.writeHead(503, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              error: 'Backend server is starting up or temporarily unreachable. Please retry in a few seconds.',
+              code: 'BACKEND_UNAVAILABLE',
+            }));
+          });
+        },
       },
     },
   },

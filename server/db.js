@@ -56,7 +56,10 @@ function readLocalUsers() {
 function writeLocalUsers(users) {
   try {
     cachedUsers = users;
-    fs.writeFileSync(USERS_FILE, JSON.stringify(users, null, 2), 'utf-8');
+    fs.mkdirSync(path.dirname(USERS_FILE), { recursive: true });
+    const tmpFile = `${USERS_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(users, null, 2), 'utf-8');
+    fs.renameSync(tmpFile, USERS_FILE);
     debouncedSyncUsersToCloud(users);
   } catch (e) {
     console.warn('[DB Users] Failed to write users.json:', e.message);
@@ -77,7 +80,10 @@ async function initUsersFromCloud() {
       if (Array.isArray(restored) && restored.length > 0) {
         cachedUsers = restored;
         try {
-          fs.writeFileSync(USERS_FILE, JSON.stringify(restored, null, 2), 'utf-8');
+          fs.mkdirSync(path.dirname(USERS_FILE), { recursive: true });
+          const tmpFile = `${USERS_FILE}.tmp`;
+          fs.writeFileSync(tmpFile, JSON.stringify(restored, null, 2), 'utf-8');
+          fs.renameSync(tmpFile, USERS_FILE);
         } catch (_) {}
         console.log(`[DB Users] Restored ${restored.length} users from Supabase cloud storage (active cloud authority).`);
       }
@@ -86,7 +92,14 @@ async function initUsersFromCloud() {
     console.warn('[DB Users] Cloud restore warning:', e.message);
   }
 }
-initUsersFromCloud().catch(() => {});
+const usersInitPromise = initUsersFromCloud().catch(() => {});
+
+async function readLocalUsersAsync() {
+  const local = readLocalUsers();
+  if (local.length > 0) return local;
+  await usersInitPromise;
+  return readLocalUsers();
+}
 
 // Table name mapping helper (e.g. daily_pnl_logs -> pnl_history)
 function getSupabaseTableName(tableName) {
@@ -458,7 +471,7 @@ function ensureTableCached(sTable) {
 export const db = {
   select: async (tableName, options = {}) => {
     if (tableName === 'users') {
-      return readLocalUsers();
+      return readLocalUsersAsync();
     }
 
     const { forceRefresh = false } = options;
@@ -542,7 +555,7 @@ export const db = {
 
   selectWhere: async (tableName, matchObj, options = {}) => {
     if (tableName === 'users') {
-      const users = readLocalUsers();
+      const users = await readLocalUsersAsync();
       if (!matchObj || Object.keys(matchObj).length === 0) return users;
       return users.filter(row => {
         return Object.entries(matchObj).every(([k, v]) => row[k] === v);

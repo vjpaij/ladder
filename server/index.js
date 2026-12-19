@@ -258,6 +258,16 @@ app.get('/api/internal/full-snapshot', authenticateToken, (req, res) => {
   }
 });
 
+// Global JSON error handler for API routes (prevents HTML error pages for malformed JSON or middleware errors)
+app.use('/api', (err, _req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+    return res.status(400).json({ error: 'Invalid request payload.' });
+  }
+  console.error('[API Unhandled Error]:', err?.message || err);
+  return res.status(err?.status || 500).json({ error: err?.message || 'Internal server error.' });
+});
+
 // -------------------------------------------------------------
 // Server Boot & Background Schedulers
 // -------------------------------------------------------------
