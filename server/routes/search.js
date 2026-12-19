@@ -296,6 +296,18 @@ router.post('/refresh-prices', authenticateToken, async (req, res) => {
         const result = await refreshActiveHoldingsPrices({ forceAll: isAnyMarketOpen(), marketSession: 'ALL', persistToDb: false });
         totalUpdated += Number(result?.updatedCount) || 0;
 
+        // 2a. Check & sync latest published NPS/MF NAVs on login (ensures same-day login reflects newly published Protean CRA NAVs immediately)
+        try {
+          const navSyncResult = await syncAllMissingNavs({ persistToDb: true }).catch(() => null);
+          if (navSyncResult?.npsUpdated > 0) {
+            totalUpdated += navSyncResult.npsUpdated;
+            await syncRecentNpsEodValuations().catch(() => {});
+          }
+          if (navSyncResult?.mfUpdated > 0) {
+            totalUpdated += navSyncResult.mfUpdated;
+          }
+        } catch (_) {}
+
         // 2b. Bridge any missed multi-day historical closing candles (e.g. skipped login on prior trading days) BEFORE EOD catch-up & chart render
         const holdings = await db.select('holdings');
         const hp = getHistoricalPricesMap();
