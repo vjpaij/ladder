@@ -226,9 +226,17 @@ export default function StockAnalysisView({ holdings = [], onSelectHolding, onRe
 
   useEffect(() => {
     reload(!!cachedStockAnalysisData);
-    const timer = setInterval(() => reload(true), 15 * 60 * 1000);
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      reload(true);
+    }, 15 * 60 * 1000);
+    let lastFocusRefresh = Date.now();
     const refreshOnFocus = () => {
-      if (document.visibilityState === 'visible') reload(true);
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastFocusRefresh < 60000) return;
+      lastFocusRefresh = now;
+      reload(true);
     };
     window.addEventListener('focus', refreshOnFocus);
     document.addEventListener('visibilitychange', refreshOnFocus);

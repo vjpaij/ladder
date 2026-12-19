@@ -178,6 +178,7 @@ export default function CalendarView() {
     fetchLogs();
     // Background polling: calendar data refreshes periodically
     const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       fetchLogs(true);
     }, 60000);
     return () => clearInterval(interval);

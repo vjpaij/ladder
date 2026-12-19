@@ -12,7 +12,9 @@ if (initialSavedToken) {
   axios.defaults.headers.common.Authorization = `Bearer ${initialSavedToken}`;
 }
 
-// Global axios request interceptor guaranteeing dynamic token attachment on every outgoing request
+// Global axios request & response interceptors:
+// 1. Dynamic JWT token attachment on every outgoing request
+// 2. Automatic transient retry with Retry-After + jittered exponential backoff for 429/502/503/504
 if (typeof window !== 'undefined' && !window.__ladderAxiosIntercepted) {
   window.__ladderAxiosIntercepted = true;
   axios.interceptors.request.use((config) => {
@@ -25,6 +27,40 @@ if (typeof window !== 'undefined' && !window.__ladderAxiosIntercepted) {
     }
     return config;
   }, (error) => Promise.reject(error));
+
+  axios.interceptors.response.use(
+    (response) => response,
+    async (error) => {
+      const config = error?.config;
+      if (!config || config.__skipGlobalRetry) {
+        return Promise.reject(error);
+      }
+      const status = error?.response?.status;
+      const method = String(config.method || 'get').toLowerCase();
+      const isTransientStatus = status === 429 || status === 502 || status === 503 || status === 504;
+      const isIdempotentNetworkDrop = !error?.response && (method === 'get' || method === 'head') && error?.code !== 'ERR_CANCELED';
+
+      if (!isTransientStatus && !isIdempotentNetworkDrop) {
+        return Promise.reject(error);
+      }
+
+      const maxRetries = status === 429 ? 3 : 2;
+      const attempt = (config.__retryAttempt || 0) + 1;
+      if (attempt > maxRetries) {
+        return Promise.reject(error);
+      }
+
+      config.__retryAttempt = attempt;
+      const retryAfterHeader = Number(error?.response?.headers?.['retry-after']);
+      const baseDelay = Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
+        ? Math.min(retryAfterHeader * 1000, 10000)
+        : Math.min(1200 * Math.pow(2, attempt - 1), 6000);
+      const jitter = Math.floor(Math.random() * 400);
+
+      await new Promise((resolve) => setTimeout(resolve, baseDelay + jitter));
+      return axios.request(config);
+    }
+  );
 }
 
 // Global fetch interceptor ensuring any native fetch('/api/...') passes JWT authorization
@@ -276,7 +312,10 @@ export function ThemeAuthProvider({ children }) {
       }
     };
     fetchLiveFx();
-    const interval = setInterval(fetchLiveFx, 60000); // 60s minimum per Rule 19
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      fetchLiveFx();
+    }, 60000); // 60s minimum per Rule 19, paused when tab is hidden
     return () => clearInterval(interval);
   }, []);
 

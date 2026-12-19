@@ -114,16 +114,20 @@ function AuthenticatedApp() {
       handleRefreshPrices({ trigger: 'LOGIN', silent: true });
     }, 1500);
 
-    // Refresh periodically while the dashboard is open (30s minimum per Rule 19).
+    // Refresh periodically while the dashboard is open (60s, paused when tab is hidden to prevent 429/502 bursts).
     const pollInterval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       fetchDashboardData(true);
-    }, 30000);
+    }, 60000);
 
-    // Instant refresh when user switches back to this tab
+    // Throttled refresh when user switches back to this tab (min 30s cooldown prevents double-firing focus + visibilitychange)
+    let lastFocusRefresh = Date.now();
     const handleFocus = () => {
-      if (document.visibilityState === 'visible') {
-        fetchDashboardData(true);
-      }
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastFocusRefresh < 30000) return;
+      lastFocusRefresh = now;
+      fetchDashboardData(true);
     };
     window.addEventListener('focus', handleFocus);
     document.addEventListener('visibilitychange', handleFocus);
@@ -221,7 +225,10 @@ function AuthenticatedApp() {
 
       // Sync live FX rate into global context so all currency conversions use today's real rate
       if (sumRes.data.fxRate) setFxRate(sumRes.data.fxRate);
-      window.dispatchEvent(new CustomEvent('ladder-data-updated'));
+      // Only broadcast calendar reload on explicit non-silent refreshes (prevents 60s /api/daily-pnl storms)
+      if (!isSilent || forceRefresh) {
+        window.dispatchEvent(new CustomEvent('ladder-data-updated'));
+      }
     } catch (err) {
       const status = err.response?.status;
       // Retry transient Render wake-up / gateway 502/503/504 responses automatically

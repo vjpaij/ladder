@@ -932,7 +932,11 @@ export default function BuyAnalysisView({ embedded = false, onStatsChange, holdi
       } catch (_) {}
     };
     checkSyncStatus();
-    const interval = setInterval(checkSyncStatus, 8000);
+    // Rule 19: >= 30s polling, paused when tab is hidden to prevent Cloudflare/Render 429 bursts
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      checkSyncStatus();
+    }, 45000);
     return () => { active = false; clearInterval(interval); };
   }, []);
 
@@ -1018,9 +1022,17 @@ export default function BuyAnalysisView({ embedded = false, onStatsChange, holdi
 
   useEffect(() => {
     fetchData();
-    const timer = setInterval(() => fetchData(true), 15 * 60 * 1000);
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      fetchData(true);
+    }, 15 * 60 * 1000);
+    let lastFocusRefresh = Date.now();
     const refreshOnFocus = () => {
-      if (document.visibilityState === 'visible') fetchData(false);
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastFocusRefresh < 60000) return;
+      lastFocusRefresh = now;
+      fetchData(false);
     };
     window.addEventListener('focus', refreshOnFocus);
     document.addEventListener('visibilitychange', refreshOnFocus);
