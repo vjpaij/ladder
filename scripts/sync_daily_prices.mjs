@@ -134,7 +134,7 @@ function getLatestSymbolDate(series) {
   return dates.length > 0 ? dates[dates.length - 1] : '';
 }
 
-async function syncStaleBuyUniverseStocks(historicalData, alreadySyncedSymbols = new Set()) {
+async function syncStaleBuyUniverseStocks(historicalData, alreadySyncedSymbols = new Set(), { backfill2y = false } = {}) {
   const todayIST = getTodayIST();
   const marketOpenNow = isIndianMarketOpen();
   const prevDateObj = new Date(`${todayIST}T00:00:00Z`);
@@ -177,34 +177,55 @@ async function syncStaleBuyUniverseStocks(historicalData, alreadySyncedSymbols =
   const staleSymbols = [];
   for (const clean of candidateSet) {
     if (alreadySyncedSymbols.has(clean)) continue;
-    const latest = getLatestSymbolDate(historicalData[clean] || historicalData[`${clean}.NS`] || historicalData[`${clean}.BO`]);
-    // Only fetch symbols already tracked or in NSE500/Screener whose latest candle lags targetTradingDay
-    if (latest && latest < targetTradingDay) {
-      staleSymbols.push({ clean, latest });
+    const existing = historicalData[clean] || historicalData[`${clean}.NS`] || historicalData[`${clean}.BO`];
+    const existingCount = existing ? Object.keys(existing).length : 0;
+    const latest = getLatestSymbolDate(existing);
+    if (backfill2y && existingCount < 460) {
+      staleSymbols.push({ clean, latest: latest || '2024-01-01', needs2y: true });
+    } else if (latest && latest < targetTradingDay) {
+      // Only fetch symbols already tracked or in NSE500/Screener whose latest candle lags targetTradingDay
+      staleSymbols.push({ clean, latest, needs2y: false });
     }
   }
 
-  console.log(`--- Syncing Stale Buy Universe Candidates (< ${targetTradingDay}): ${staleSymbols.length} symbols ---`);
+  console.log(`--- Syncing Buy Universe Candidates (${backfill2y ? '2Y backfill + stale' : `< ${targetTradingDay}`}): ${staleSymbols.length} symbols ---`);
   if (staleSymbols.length === 0) return 0;
 
   let updatedCount = 0;
   const CONCURRENCY = 15;
   for (let i = 0; i < staleSymbols.length; i += CONCURRENCY) {
     const batch = staleSymbols.slice(i, i + CONCURRENCY);
-    await Promise.allSettled(batch.map(async ({ clean, latest }) => {
+    await Promise.allSettled(batch.map(async ({ clean, latest, needs2y }) => {
       const daysBehind = Math.max(1, Math.round((Date.parse(`${targetTradingDay}T00:00:00Z`) - Date.parse(`${latest}T00:00:00Z`)) / 86400000));
-      const range = daysBehind <= 22 ? '1mo' : '3mo';
+      const range = needs2y ? '2y' : (daysBehind <= 22 ? '1mo' : '3mo');
       let fetchSym = SYMBOL_MAP[clean] || `${clean}.NS`;
-      let fresh = await fetchYahooFinanceHistorical(fetchSym, latest || '2024-01-01', range);
+      let fresh = await fetchYahooFinanceHistorical(fetchSym, needs2y ? '2024-01-01' : (latest || '2024-01-01'), range);
       if (Object.keys(fresh).length === 0 && fetchSym.endsWith('.NS')) {
-        fresh = await fetchYahooFinanceHistorical(fetchSym.replace('.NS', '.BO'), latest || '2024-01-01', range);
+        fresh = await fetchYahooFinanceHistorical(fetchSym.replace('.NS', '.BO'), needs2y ? '2024-01-01' : (latest || '2024-01-01'), range);
       }
       if (marketOpenNow && fresh[todayIST]) {
         delete fresh[todayIST]; // Never store premature unfinished intraday close as EOD candle
       }
       if (Object.keys(fresh).length > 0) {
-        historicalData[clean] = { ...(historicalData[clean] || {}), ...fresh };
-        updatedCount++;
+        const cur = historicalData[clean] || {};
+        if (needs2y) {
+          // For 2Y backfill, fill strictly missing historical dates while preserving any curated/healed recent dates
+          const merged = { ...fresh };
+          for (const [d, p] of Object.entries(cur)) {
+            if (p > 0) merged[d] = p;
+          }
+          // Sanity check: if Yahoo's older history has a split-basis mismatch (>35% jump across boundary), skip overwriting
+          const curDates = Object.keys(cur).sort();
+          const boundary = curDates[0];
+          const bNew = fresh[boundary];
+          const bOld = cur[boundary];
+          const ratioOk = !bNew || !bOld || (bNew / bOld >= 0.70 && bNew / bOld <= 1.40);
+          historicalData[clean] = ratioOk ? merged : cur;
+          if (ratioOk) updatedCount++;
+        } else {
+          historicalData[clean] = { ...cur, ...fresh };
+          updatedCount++;
+        }
       }
     }));
 
@@ -219,7 +240,8 @@ async function syncStaleBuyUniverseStocks(historicalData, alreadySyncedSymbols =
 
 async function syncAllPrices() {
   const args = new Set(process.argv.slice(2));
-  const universeOnly = args.has('--universe-only');
+  const backfill2y = args.has('--backfill-2y');
+  const universeOnly = args.has('--universe-only') || backfill2y;
   const syncUniverse = universeOnly || args.has('--universe') || args.has('--all');
 
   console.log('=== 1. Loading existing historical data ===');
@@ -355,10 +377,12 @@ async function syncAllPrices() {
   }
 
   if (syncUniverse) {
-    await syncStaleBuyUniverseStocks(historicalData, syncedInHoldings);
+    await syncStaleBuyUniverseStocks(historicalData, syncedInHoldings, { backfill2y });
   }
 
-  fs.writeFileSync(DATA_FILE, JSON.stringify(historicalData, null, 2));
+  const tmpPath = `${DATA_FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(historicalData));
+  fs.renameSync(tmpPath, DATA_FILE);
   console.log(`Saved updated historical prices for ${Object.keys(historicalData).length} symbols to ${DATA_FILE}`);
 }
 

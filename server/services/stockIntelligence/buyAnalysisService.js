@@ -705,6 +705,34 @@ export function buildBuyAnalyses(
           : `Already surged +${rsScore.toFixed(1)}% in 6M (+${extState.ext30w ?? extState.ext50e}% vs 30w-SMA)`;
         reason = `${runTxt} without accelerating earnings (${fundResult.score}/100 fund, PAT ${patTxt}) — weak forward 100% runway from current top; awaiting 50-EMA pullback or profit acceleration.`;
         isStrongBuyEligible = false;
+      } else if (latestPriceAgeDays <= 45 && trendData.hasSufficientAgeHistory && Number(trendData.weeksAbove30w) > 40 && (signal === 'STRONG_BUY' || signal === 'BUY')) {
+        // Plan_B (v8.6.0): Stage-2 runs > 40w continuously above 30w-SMA stagnate (>52w: 1.1% med 1Y, 3.9% 2x odds)
+        // and deepen worst drawdown by +6.8% (-40.2% vs -33.4%). Downgrade to WATCH until a fresh base resets.
+        signal = 'WATCH';
+        reason = `Stale Stage-2 run (${trendData.weeksAbove30w} consecutive weeks above 30w-SMA > 40w limit) — high stagnation/drawdown risk; awaiting fresh base reset.`;
+        isStrongBuyEligible = false;
+        if (Array.isArray(fundResult.tags) && !fundResult.tags.some(t => t.tag === 'STALE_STAGE2_AGE')) {
+          fundResult.tags.unshift({
+            tag: 'STALE_STAGE2_AGE',
+            label: `Stale Stage-2 (${trendData.weeksAbove30w}w > 40w)`,
+            color: 'amber',
+            informational: true
+          });
+        }
+      } else if (latestPriceAgeDays <= 45 && Number(fundamentals.marketCapCr) >= 50000 && signal === 'STRONG_BUY') {
+        // Plan_B (v8.6.0): Large/Mega caps >= ₹50,000 Cr exhibit ~2.0% 100% 1Y odds vs 16.7%-45.8% in ₹1k-15k Cr.
+        // Keep visible as BUY (quality compounder) while reserving STRONG_BUY strictly for ₹1k-50k Cr 2x-runway leaders.
+        signal = 'BUY';
+        reason = `Large/Mega Cap (₹${Math.round(Number(fundamentals.marketCapCr)).toLocaleString('en-IN')} Cr ≥ ₹50k Cr): ~2.0% historical 100% 1Y odds. Kept as BUY for lower-volatility compounding; STRONG_BUY reserved for ₹1k–₹50k Cr leaders.`;
+        isStrongBuyEligible = false;
+        if (Array.isArray(fundResult.tags) && !fundResult.tags.some(t => t.tag === 'MEGA_CAP_LOW_2X_ODDS')) {
+          fundResult.tags.unshift({
+            tag: 'MEGA_CAP_LOW_2X_ODDS',
+            label: 'Large/Mega Cap (≥₹50k Cr · Lower 2× Odds)',
+            color: 'slate',
+            informational: true
+          });
+        }
       }
       const recentEps = Array.isArray(fundamentals.annualEps) ? fundamentals.annualEps.slice(-4).map(Number) : [];
       const strongBuyBlockers = [
@@ -795,6 +823,11 @@ export function buildBuyAnalyses(
         isExtended: extState.isExtended,
         extAbove30w: extState.ext30w,
         pctFromEma50: extState.ext50e,
+        sma40w: trendData.sma40Week ?? null,
+        disasterStopPct: trendData.disasterStopPct ?? 0.30,
+        dailyVolPct: trendData.dailyVolPct ?? null,
+        weeksAbove30w: trendData.weeksAbove30w ?? null,
+        hasSufficientAgeHistory: Boolean(trendData.hasSufficientAgeHistory),
         fundamentalGrade: fundResult.fundamentalGrade,
         fundamentalCoveragePct: fundResult.coveragePct,
         fundamentalDataValid: fundResult.isValid,

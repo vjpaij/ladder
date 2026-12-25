@@ -95,6 +95,40 @@ function parseListingDays(listingDate, today) {
   return Math.floor((todayMs - parsed.getTime()) / 86400000);
 }
 
+/**
+ * Computes stock-specific volatility-scaled disaster GTT stop distance (v8.6.1 · Plan_B).
+ * Uses 1.5 standard deviations of 63-day (1-quarter) close-to-close log returns:
+ *   clamp(1.5 * sigmaDaily * sqrt(63), 0.15, 0.45)
+ * Identical on OHLC and close-only series (zero hardcoded one-size-fits-all -30%).
+ * Backtested (2022–2026): W1 41.0% (₹196L), MEAN5 34.2%, 65 sells, 23% LTCG vs 34.0%/67 on fixed -30%.
+ */
+export function computeDynamicDisasterStopPct(dailySeries = [], { lookback = 63, sigmaMult = 1.5, minPct = 0.15, maxPct = 0.45, excludeLatest = true } = {}) {
+  const rows = Array.isArray(dailySeries) ? dailySeries : [];
+  // Exclude the latest session when sufficient prior history exists so a sudden single-day
+  // crash/gap-down cannot inflate its own rolling σ(63d) window and move the GTT goalpost downward.
+  const baseRows = excludeLatest && rows.length > 21 ? rows.slice(0, -1) : rows;
+  const slice = baseRows.slice(-(lookback + 1));
+  const rets = [];
+  for (let i = 1; i < slice.length; i += 1) {
+    const prev = Number(slice[i - 1]?.close);
+    const cur = Number(slice[i]?.close);
+    if (prev > 0 && cur > 0) rets.push(Math.log(cur / prev));
+  }
+  if (rets.length < 20) {
+    return { disasterStopPct: 0.30, dailyVolPct: null, volLookbackDays: rets.length };
+  }
+  const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
+  const variance = rets.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(1, rets.length - 1);
+  const sigmaDaily = Math.sqrt(variance);
+  const rawPct = sigmaDaily * Math.sqrt(lookback) * sigmaMult;
+  const disasterStopPct = Math.round(Math.min(maxPct, Math.max(minPct, rawPct)) * 10000) / 10000;
+  return {
+    disasterStopPct,
+    dailyVolPct: Math.round(sigmaDaily * 10000) / 100,
+    volLookbackDays: rets.length
+  };
+}
+
 export function analyzeTechnicalTrend(rawPrices, {
   today = new Date().toISOString().slice(0, 10),
   candleMapList = null,
@@ -105,6 +139,7 @@ export function analyzeTechnicalTrend(rawPrices, {
   isExplicitIpo = null
 } = {}) {
   const daily = normalizePriceSeries(rawPrices);
+  const { disasterStopPct, dailyVolPct, volLookbackDays } = computeDynamicDisasterStopPct(daily);
   const weekly = aggregateWeeklyCloses(daily, { today, includeCurrentWeek });
   const latest = weekly.at(-1);
   const latestSma = simpleMovingAverage(weekly.map(row => row.close), 30);
@@ -224,6 +259,9 @@ export function analyzeTechnicalTrend(rawPrices, {
         bufferToTrailingFloorPct,
         stopFloorBreached: isStopBreached || isHardRiskCut,
         peakGainPct: Number((peakGainPct * 100).toFixed(1)),
+        disasterStopPct,
+        dailyVolPct,
+        volLookbackDays,
         ...daily21,
         evidence: [
           { key: 'ipo_high', value: ipoHigh, observedAt: daily.at(-1)?.date },
@@ -250,7 +288,15 @@ export function analyzeTechnicalTrend(rawPrices, {
       weeklyClose: latest?.close ?? null,
       sma30Week: latestSma,
       sma30WeekFourWeekSlopePct: null,
+      sma40Week: null,
+      sma40WeekFourWeekSlopePct: null,
+      disasterStopPct,
+      dailyVolPct,
+      volLookbackDays,
       weeksBelowAverage: 0,
+      weeksBelow40w: 0,
+      weeksAbove30w: 0,
+      hasSufficientAgeHistory: false,
       slopeDown: null,
       drawdownFrom20WeekHighPct: null,
       annualizedVolatility20DayPct: null,
@@ -275,13 +321,29 @@ export function analyzeTechnicalTrend(rawPrices, {
 
   const closes = weekly.map(row => row.close);
   const smaHistory = weekly.map((_, index) => simpleMovingAverage(closes.slice(0, index + 1), 30));
+  const sma40History = weekly.map((_, index) => simpleMovingAverage(closes.slice(0, index + 1), 40));
+  const latestSma40 = sma40History.at(-1) ?? null;
   let weeksBelowAverage = 0;
   for (let i = weekly.length - 1; i >= 0; i -= 1) {
     const sma = smaHistory[i];
     if (sma === null || weekly[i].close >= sma) break;
     weeksBelowAverage += 1;
   }
+  let weeksAbove30w = 0;
+  for (let i = weekly.length - 1; i >= 0; i -= 1) {
+    const sma = smaHistory[i];
+    if (sma === null || weekly[i].close <= sma) break;
+    weeksAbove30w += 1;
+  }
+  const hasSufficientAgeHistory = smaHistory.filter(v => v !== null).length >= 41;
+  let weeksBelow40w = 0;
+  for (let i = weekly.length - 1; i >= 0; i -= 1) {
+    const sma40 = sma40History[i];
+    if (sma40 === null || weekly[i].close >= sma40) break;
+    weeksBelow40w += 1;
+  }
   const priorSma = smaHistory.at(-5);
+  const priorSma40 = sma40History.at(-5) ?? null;
   const slopeDown = priorSma !== null && priorSma !== undefined && latestSma < priorSma;
   const confirmed = weeksBelowAverage >= 3 && slopeDown;
   const watch = weeksBelowAverage >= 2;
@@ -386,7 +448,15 @@ export function analyzeTechnicalTrend(rawPrices, {
     weeklyClose: latest.close,
     sma30Week: latestSma,
     sma30WeekFourWeekSlopePct: priorSma ? (latestSma / priorSma - 1) * 100 : null,
+    sma40Week: latestSma40,
+    sma40WeekFourWeekSlopePct: (priorSma40 && latestSma40) ? (latestSma40 / priorSma40 - 1) * 100 : null,
+    disasterStopPct,
+    dailyVolPct,
+    volLookbackDays,
     weeksBelowAverage,
+    weeksBelow40w,
+    weeksAbove30w,
+    hasSufficientAgeHistory,
     slopeDown,
     drawdownFrom20WeekHighPct: drawdownFrom20WeekHigh === null ? null : drawdownFrom20WeekHigh * 100,
     annualizedVolatility20DayPct: volatility20Day === null ? null : volatility20Day * 100,

@@ -8,7 +8,7 @@ import { getPersistedRate } from '../fxRateStore.js';
 import { normalizeSector, resolveEquitySector } from './buyAnalysisService.js';
 import { resolveCanonicalBaseSymbol } from './symbolAliasService.js';
 
-export const CANONICAL_GTT_TIERS = new Set(['INITIAL_15PCT', 'SMA30_TREND_EXIT']);
+export const CANONICAL_GTT_TIERS = new Set(['CATASTROPHE_VOL_SIGMA']);
 
 function resolveUsFxRate(holding) {
   return Number(holding?.fx_rate) || Number(getPersistedRate('USD_INR')) || 92.75;
@@ -218,77 +218,66 @@ function deriveLogicalTrimQuantity({
  * suggested action is to HOLD core position with 0 sales.
  */
 /**
- * Resolves the canonical broker catastrophe GTT trigger price for proven winners (>= +15% profit cushion).
- * Option A (OptA2): Places the intraday catastrophe GTT 7% below 30w-SMA to absorb normal NSE intraday
- * wicks (p5 = -5.50%), floored at -15% below avg cost when 30w-SMA lags far below entry.
- * Exit decisions follow 2 consecutive Friday closes below 30w-SMA (never intraday wicks or cmp*0.85 oscillation).
+ * Resolves the canonical broker black-swan disaster GTT trigger price (Plan_B · v8.6.1).
+ * Uses stock-specific 1.5σ(63d) volatility stop distance (clamped 15%–45%) anchored to avg cost —
+ * zero hardcoded one-size-fits-all -30%, zero cmp*0.85 oscillation, zero trailing intraday wicks.
+ * Primary trend exit is 2 consecutive Friday closes below 40w-SMA (200-DMA).
  */
-export function resolveWinnerStopTarget({ cmp = 0, avg = 0, sma30 = 0, atrFloor = 0, t1Trigger = 0 } = {}) {
+export function resolveWinnerStopTarget({ cmp = 0, avg = 0, disasterStopPct = 0.30 } = {}) {
   const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
-  const avgCatFloor = avg > 0 ? round2(avg * 0.85) : 0;
-  const smaCatFloor = sma30 > 0 ? round2(sma30 * 0.93) : 0;
-  if (avgCatFloor > 0 && smaCatFloor > 0) {
-    return round2(Math.max(avgCatFloor, smaCatFloor));
-  }
-  if (smaCatFloor > 0) return smaCatFloor;
-  if (avgCatFloor > 0) return avgCatFloor;
-  if (t1Trigger > 0) return round2(t1Trigger);
-  return atrFloor > 0 ? round2(atrFloor) : (cmp > 0 ? round2(cmp * 0.85) : 0);
+  const rawDist = Number(disasterStopPct);
+  const stopDist = Number.isFinite(rawDist) && rawDist > 0
+    ? Math.min(0.45, Math.max(0.15, rawDist))
+    : 0.30;
+  const mult = 1 - stopDist;
+  if (avg > 0) return round2(avg * mult);
+  return cmp > 0 ? round2(cmp * mult) : 0;
 }
 
-function buildStagedExitPlan({ holding, currentPrice, sma30Week, chandelierStopPrice, trailingFloorPrice, state, action, isRecentBuy, pnlFromLatestBuyPct, suggestedSellQuantity, sizingRatio, sizingMethod, ledgerAudit }) {
+function buildStagedExitPlan({ holding, currentPrice, sma30Week, sma40Week, disasterStopPct, chandelierStopPrice, state, action, isRecentBuy, pnlFromLatestBuyPct, ledgerAudit }) {
   const currentQty = Number(holding.quantity) || 0;
   const avgBuyPrice = Number(holding.avg_buy_price || holding.avgBuyPrice || holding.costBasis) || 0;
-  const initialCatStop = avgBuyPrice > 0 ? Number((avgBuyPrice * 0.85).toFixed(2)) : 0;
-  const weeklyStopPrice = avgBuyPrice > 0 ? Number((avgBuyPrice * 0.90).toFixed(2)) : 0;
-  const stopFloor = Number(trailingFloorPrice || chandelierStopPrice) || 0;
+  const rawDist = Number(disasterStopPct);
+  const stopDist = Number.isFinite(rawDist) && rawDist > 0 ? Math.min(0.45, Math.max(0.15, rawDist)) : 0.30;
+  const stopPctLabel = (stopDist * 100).toFixed(1);
+  const disasterGttPrice = avgBuyPrice > 0
+    ? Number((avgBuyPrice * (1 - stopDist)).toFixed(2))
+    : (currentPrice > 0 ? Number((currentPrice * (1 - stopDist)).toFixed(2)) : Number(chandelierStopPrice || 0));
+  const sma40Num = Number(sma40Week) || 0;
   const sma30Num = Number(sma30Week) || 0;
+  const weeklyTrendMa = sma40Num > 0 ? sma40Num : sma30Num;
+  const weeklyTrendLabel = sma40Num > 0 ? '40w-SMA' : '30w-SMA';
+  const weeklyTriggerPrice = weeklyTrendMa > 0 ? Number(weeklyTrendMa.toFixed(2)) : disasterGttPrice;
   const pnlNum = Number(pnlFromLatestBuyPct) || 0;
-
-  // Option A (OptA2) Canonical Weekly-Close + Catastrophe GTT Rule:
-  // - Unproven (< +15% gain): -15% intraday catastrophe GTT / -10% Friday weekly close exit.
-  // - Proven Winner (>= +15% gain): 2 consecutive Friday closes < 30w-SMA / Catastrophe GTT at max(-15% avg, 30w-SMA -7%).
   const hasProfitCushion = avgBuyPrice <= 0 || (pnlFromLatestBuyPct !== null && pnlFromLatestBuyPct !== undefined && pnlNum >= 15);
-  const winnerCatGtt = hasProfitCushion
-    ? resolveWinnerStopTarget({ cmp: currentPrice, avg: avgBuyPrice, sma30: sma30Num, atrFloor: stopFloor })
-    : 0;
-  const sma30Trigger = sma30Num > 0 ? Number(sma30Num.toFixed(2)) : (stopFloor > 0 ? Number(stopFloor.toFixed(2)) : Number(currentPrice));
   const isFullExit = state === 'FULL_EXIT_CANDIDATE' || action === 'FULL_EXIT';
   const isRetestHold = action === 'ACCUMULATION_RETEST';
 
-  const triggerPrice1 = hasProfitCushion
-    ? winnerCatGtt
-    : (initialCatStop > 0 ? initialCatStop : (stopFloor || currentPrice));
-
+  const triggerPrice1 = disasterGttPrice;
   const tranche1Triggered = !isRetestHold && (isFullExit || (currentPrice > 0 && triggerPrice1 > 0 && currentPrice <= triggerPrice1));
   const totalActionShares = isFullExit ? currentQty : 0;
 
   const tranche1 = {
-    name: hasProfitCushion
-      ? '100% Trend Exit (2-Wk Close < 30w-SMA · -7% Cat. GTT)'
-      : '100% Capital Defense (-15% Cat. GTT / -10% Fri Close)',
+    name: `100% Trend Exit (2-Wk Close < ${weeklyTrendLabel} · -${stopPctLabel}% 1.5σ Disaster GTT)`,
     targetShares: currentQty,
     triggerPrice: triggerPrice1,
-    weeklyTriggerPrice: hasProfitCushion ? sma30Trigger : weeklyStopPrice,
-    weeklyExitRule: hasProfitCushion ? '2 Fri closes < 30w-SMA' : 'Fri close <= -10%',
+    disasterStopPct: stopDist,
+    weeklyTriggerPrice,
+    weeklyExitRule: `2 Fri closes < ${weeklyTrendLabel}`,
     status: isRetestHold ? 'PENDING' : (currentQty > 0 ? (tranche1Triggered ? 'READY' : 'PENDING') : 'INACTIVE'),
     executionNote: isRetestHold
-      ? `Initial retest buffer. Catastrophe GTT at ₹${triggerPrice1} (-15% intraday); Friday close review at ₹${weeklyStopPrice} (-10%).`
+      ? `Initial retest buffer. Dynamic 1.5σ disaster GTT at ₹${triggerPrice1} (-${stopPctLabel}% cost); primary exit on 2 Fri closes < ${weeklyTrendLabel} (₹${weeklyTriggerPrice}).`
       : isFullExit
         ? `100% exit triggered (${currentQty} shares).`
-        : hasProfitCushion
-          ? `Hold 100% (${currentQty} shares). Exit on 2 consecutive Friday closes < 30w-SMA (₹${sma30Trigger}); broker catastrophe GTT sits at ₹${triggerPrice1} (-7% wick buffer, min -15% vs avg).`
-          : `Unproven (< +15% gain): Catastrophe GTT at ₹${triggerPrice1} (-15% intraday); exit alert at ₹${weeklyStopPrice} (-10% Friday close).`
+        : `Hold 100% (${currentQty} shares). Primary exit: 2 consecutive Friday closes < ${weeklyTrendLabel} (₹${weeklyTriggerPrice}). Dynamic 1.5σ disaster GTT: ₹${triggerPrice1} (-${stopPctLabel}% cost, volatility-scaled insurance only).`
   };
 
   const tranche2 = {
-    name: 'Single-Stage M6 Unified Exit',
+    name: 'Single-Stage Plan_B Unified Exit',
     targetShares: 0,
     triggerPrice: null,
     status: 'INACTIVE',
-    executionNote: hasProfitCushion
-      ? 'No partial trims — 100% rides with 2-week 30w-SMA trend confirmation.'
-      : 'No 33%/67% split — 100% exit protects initial capital cleanly.'
+    executionNote: `No partial trims and no trailing intraday GTT — 100% rides with 2-week ${weeklyTrendLabel} trend confirmation.`
   };
 
   return {
@@ -296,13 +285,14 @@ function buildStagedExitPlan({ holding, currentPrice, sma30Week, chandelierStopP
     tranche2,
     isSingleStageStop: true,
     hasProfitCushion,
+    disasterStopPct: stopDist,
     totalActionShares,
     catchUpSellQuantity: totalActionShares,
     ledgerAudit: {
       ...ledgerAudit,
       auditMessage: ledgerAudit.recentSharesSold > 0
         ? `Recent ledger activity: ${ledgerAudit.recentSharesSold} sold${ledgerAudit.recentSharesBought > 0 ? `, ${ledgerAudit.recentSharesBought} bought` : ''}. Balance: ${currentQty} shares.`
-        : 'Active holding: 100% unified exit rule active.'
+        : 'Active holding: 100% Plan_B unified exit rule active.'
     }
   };
 }
@@ -316,9 +306,10 @@ export function calculateTriggeredStagedSell(analysis) {
   const triggeredTranches = [plan.tranche1, plan.tranche2]
     .filter(tranche => tranche
       && tranche.status !== 'COMPLETED'
+      && tranche.status !== 'INACTIVE'
       && Number(tranche.targetShares) > 0
-      && Number(tranche.triggerPrice) > 0
-      && currentPrice <= Number(tranche.triggerPrice));
+      && (tranche.status === 'READY'
+        || (Number(tranche.triggerPrice) > 0 && currentPrice <= Number(tranche.triggerPrice))));
   const quantity = Math.min(
     Number(analysis.quantity) || 0,
     triggeredTranches.reduce((sum, tranche) => sum + Number(tranche.targetShares || 0), 0)
@@ -641,23 +632,23 @@ export function buildStockAnalyses(holdings, historicalPriceMap, { today, backte
     const isDataUnavailable = item.state === 'DATA_UNAVAILABLE' && (!item.isIpo || item.dailyObservations < 10 || item.dataQuality === 'PRICE_HISTORY_QUOTE_MISMATCH' || item.dataQuality === 'INSUFFICIENT_HISTORY');
     const isIpoHolding = Boolean(!isDataUnavailable && item.isIpo && item.dailyObservations >= 10 && item.dataQuality !== 'PRICE_HISTORY_QUOTE_MISMATCH');
     const hasProfitCushion = !hasKnownCostBasis || (overallPnlPct !== null && overallPnlPct !== undefined && Number(overallPnlPct) >= 15);
+    const weeklyTrendMa = item.sma40Week > 0 ? item.sma40Week : item.sma30Week;
+    const weeklyTrendLabel = item.sma40Week > 0 ? '40w-SMA' : '30w-SMA';
+    const weeksBelowTrend = item.sma40Week > 0 ? Number(item.weeksBelow40w || 0) : Number(item.weeksBelowAverage || 0);
+    const is2WkBelowTrend = Boolean(weeksBelowTrend >= 2 && weeklyTrendMa > 0);
+    const rawStopDist = Number(item.disasterStopPct);
+    const stopDist = Number.isFinite(rawStopDist) && rawStopDist > 0 ? Math.min(0.45, Math.max(0.15, rawStopDist)) : 0.30;
+    const stopPctLabel = (stopDist * 100).toFixed(1);
+    const isDisasterGttBreached = Boolean(hasKnownCostBasis && overallPnlPct !== null && overallPnlPct !== undefined && overallPnlPct <= -(stopDist * 100));
 
-    const isWeeklyBelow10Pct = Boolean(hasKnownCostBasis && !hasProfitCushion && item.weeklyClose > 0 && overallAvgPrice > 0 && item.weeklyClose <= overallAvgPrice * 0.90);
-    const is2WkBelowSma30 = Boolean((item.weeksBelowAverage >= 2 && item.sma30Week > 0) || isTechBreakdown);
-
-    // 2. Option A (OptA2) Weekly-Close + Catastrophe GTT Decision Evaluation (100% Unified Exit)
+    // 2. Plan_B (v8.6.1) Low-Churn Weekly-Close + Dynamic 1.5σ Volatility Disaster GTT (100% Unified Exit)
+    // Primary exit: 2 consecutive Friday closes < 40w-SMA (200-DMA). Disaster GTT: -clamp(1.5σ_63d, 15%–45%) cost.
     if (isDataUnavailable) {
       state = 'DATA_UNAVAILABLE';
       action = 'NO_RECOMMENDATION';
     } else if (isIpoHolding) {
-      // Adaptive IPO Protection (Option A): -15% Catastrophe GTT or -10% Friday Close when unproven; weekly trailing break if in profit
-      if (overallPnlPct <= -20.0 || (item.ipoLow > 0 && item.currentPrice < item.ipoLow * 0.85)) {
-        state = 'FULL_EXIT_CANDIDATE';
-        action = 'FULL_EXIT';
-      } else if (hasKnownCostBasis && overallPnlPct <= -15.0) {
-        state = 'FULL_EXIT_CANDIDATE';
-        action = 'FULL_EXIT';
-      } else if (isWeeklyBelow10Pct) {
+      // Adaptive IPO Protection (Plan_B): dynamic 1.5σ cost disaster GTT (or deep IPO base breakdown -15% below IPO low)
+      if (isDisasterGttBreached || (item.ipoLow > 0 && item.currentPrice < item.ipoLow * 0.85)) {
         state = 'FULL_EXIT_CANDIDATE';
         action = 'FULL_EXIT';
       } else if (isRecentBuy && overallPnlPct < 0) {
@@ -671,35 +662,22 @@ export function buildStockAnalyses(holdings, historicalPriceMap, { today, backte
         action = 'HOLD_AND_COMPOUND';
       }
     } else {
-      // Option A Institutional Weekly Trend & Catastrophe GTT Engine
-      if (hasKnownCostBasis && overallPnlPct !== null && overallPnlPct !== undefined && overallPnlPct <= -15.0) {
-        // -15% Intraday Catastrophe GTT: Exit 100% immediately to cap black-swan downside
+      if (isDisasterGttBreached) {
+        // Dynamic 1.5σ Cost Disaster GTT: Black-swan / fraud / circuit crash protection only
         state = 'FULL_EXIT_CANDIDATE';
         action = 'FULL_EXIT';
-      } else if (isWeeklyBelow10Pct) {
-        // -10% Friday Weekly Close Failure (< +15% unproven): Exit 100% cleanly
+      } else if (is2WkBelowTrend || (isStage4Bear && (isFundsDecaying || isGovernanceRedFlag) && weeklyTrendMa > 0 && item.weeklyClose > 0 && item.weeklyClose < weeklyTrendMa)) {
+        // Structural Trend Exit: 2 consecutive Friday closes < 40w-SMA (200-DMA) — applies to all holdings uniformly
         state = 'FULL_EXIT_CANDIDATE';
         action = 'FULL_EXIT';
-      } else if (!hasProfitCushion && (is2WkBelowSma30 && isStage4Bear)) {
-        // Structural bear breakdown on unproven holding
-        state = 'FULL_EXIT_CANDIDATE';
-        action = 'FULL_EXIT';
-      } else if (!hasProfitCushion) {
-        // Unproven (< +15%): Ignore weekday wicks above -15% catastrophe GTT; review -10% on completed Friday close
-        state = 'NORMAL';
-        action = isRecentBuy && overallPnlPct < 0 ? 'ACCUMULATION_RETEST' : 'HOLD_AND_COMPOUND';
-      } else if (is2WkBelowSma30 || ((isTechBreakdown || isStage4Bear) && (isFundsDecaying || isGovernanceRedFlag))) {
-        // Proven Winner (>= +15%): 2 consecutive Friday weekly closes below 30w-SMA -> 100% Exit
-        state = 'FULL_EXIT_CANDIDATE';
-        action = 'FULL_EXIT';
-      } else if (item.weeksBelowAverage === 1 || item.state === 'WATCH') {
-        // 1 weekly close below 30w-SMA: Watch only, await 2nd Friday close before selling
+      } else if (weeksBelowTrend === 1) {
+        // 1 weekly close < 40w-SMA: Watch only, await 2nd Friday close before selling
         state = 'WATCH';
         action = 'MONITOR';
       } else {
-        // Healthy Winner Compounding: Ignore all weekday volatility and let compounders run 100%
+        // Healthy Compounding: Ignore all weekday volatility and short-term pullbacks above 40w-SMA
         state = 'NORMAL';
-        action = 'HOLD_AND_COMPOUND';
+        action = isRecentBuy && overallPnlPct < 0 ? 'ACCUMULATION_RETEST' : 'HOLD_AND_COMPOUND';
       }
     }
 
@@ -720,17 +698,14 @@ export function buildStockAnalyses(holdings, historicalPriceMap, { today, backte
     const stagedExitPlan = buildStagedExitPlan({
       holding: item,
       currentPrice: item.currentPrice,
-      peak20WeekPrice: item.peak20WeekPrice,
       sma30Week: item.sma30Week,
+      sma40Week: item.sma40Week,
+      disasterStopPct: stopDist,
       chandelierStopPrice: item.chandelierStopPrice,
-      trailingFloorPrice: item.trailingFloorPrice,
       state,
       action,
       isRecentBuy,
       pnlFromLatestBuyPct: overallPnlPct,
-      suggestedSellQuantity: baseSizing.quantity || 0,
-      sizingRatio: baseSizing.ratio,
-      sizingMethod: baseSizing.method,
       ledgerAudit
     });
 
@@ -745,7 +720,9 @@ export function buildStockAnalyses(holdings, historicalPriceMap, { today, backte
       sizingMethod = `Fresh buy within 5-day noise corridor (P&L ${pnlFromLatestBuyPct >= 0 ? '+' : ''}${pnlFromLatestBuyPct}%). Holding through initial retest volatility without premature exit.`;
     } else if (state === 'FULL_EXIT_CANDIDATE' || action === 'FULL_EXIT') {
       suggestedSellQuantity = item.quantity;
-      sizingMethod = `M6 Unified 100% Exit (${item.quantity} shares) triggered cleanly by confirmed capital-defense or weekly 30w-SMA rule.`;
+      sizingMethod = isDisasterGttBreached
+        ? `Plan_B Dynamic -${stopPctLabel}% (1.5σ) Disaster GTT Exit (${item.quantity} shares) triggered to cap black-swan downside.`
+        : `Plan_B Structural 100% Exit (${item.quantity} shares) triggered cleanly by 2 consecutive Friday closes < ${weeklyTrendLabel} (₹${Number(weeklyTrendMa || 0).toFixed(2)}).`;
     } else if (config?.maxPositionWeightPct && currentWeightPct > config.maxPositionWeightPct && baseSizing.quantity > 0) {
       state = 'PORTFOLIO_RISK_TRIM';
       action = 'REVIEW_RISK_TRIM';
@@ -753,10 +730,10 @@ export function buildStockAnalyses(holdings, historicalPriceMap, { today, backte
       sizingMethod = baseSizing.method;
     } else if (state === 'WATCH' || action === 'MONITOR') {
       suggestedSellQuantity = null;
-      sizingMethod = `Watch (1 weekly close < 30w-SMA): Await 2nd consecutive Friday weekly close below ₹${Number(item.sma30Week || 0).toFixed(2)} before selling.`;
+      sizingMethod = `Watch (1 weekly close < ${weeklyTrendLabel}): Await 2nd consecutive Friday weekly close below ₹${Number(weeklyTrendMa || 0).toFixed(2)} before selling.`;
     } else if (action === 'HOLD_AND_COMPOUND') {
       suggestedSellQuantity = null;
-      sizingMethod = stagedExitPlan.tranche1?.executionNote || `Holding 100% (${item.quantity} shares) cleanly above M6 trigger ₹${stagedExitPlan.tranche1?.triggerPrice || '—'}.`;
+      sizingMethod = stagedExitPlan.tranche1?.executionNote || `Holding 100% (${item.quantity} shares) above ${weeklyTrendLabel} (₹${Number(weeklyTrendMa || 0).toFixed(2)}).`;
     }
 
     // 5. Principal Harvest ("Free Ride") Option
@@ -767,8 +744,8 @@ export function buildStockAnalyses(holdings, historicalPriceMap, { today, backte
       isActive: (state === 'NORMAL' && (isStage2Bull || (isIpoHolding && !isStopFloorBreached && !has4RedBreakdown))),
       title: isIpoHolding ? 'Compounding Active (Adaptive IPO Base)' : 'Compounding Active (Stage 2 Bull)',
       message: isIpoHolding
-        ? 'This holding is in a healthy post-listing adaptive base trading safely above its trailing stop floor. Trailing stop protection is active.'
-        : 'This holding is in a healthy Stage 2 structural uptrend trading above its trailing safety corridor. Standard bull market consolidations (-15% to -25%) are normal volatility in high-growth Indian compounders. Do not cut early.',
+        ? `This holding is in a healthy post-listing adaptive base. Dynamic -${stopPctLabel}% (1.5σ) disaster GTT protection is active.`
+        : `Healthy Stage 2 compounder above ${weeklyTrendLabel} (200-DMA). Standard -20% to -30% pullbacks are normal Indian multibagger volatility; do not exit early.`,
       trailingFloorPrice: item.trailingFloorPrice,
       bufferToTrailingFloorPct: item.bufferToTrailingFloorPct
     };
@@ -780,48 +757,27 @@ export function buildStockAnalyses(holdings, historicalPriceMap, { today, backte
     } else if (action === 'ACCUMULATION_RETEST') {
       explanation = `Fresh buy within 5-day noise corridor (P&L ${pnlFromLatestBuyPct >= 0 ? '+' : ''}${pnlFromLatestBuyPct}%). Holding through initial retest volatility without premature exit.`;
     } else if (isT1Done && !isT2Ready && suggestedSellQuantity === 0) {
-      explanation = `Tranche 1 trim completed (${ledgerAudit.recentSharesSold} shares sold). Holding core balance of ${item.quantity} shares; final Tranche 2 exit triggers if price breaches 30-week SMA at ₹${stagedExitPlan.tranche2?.triggerPrice}.`;
+      explanation = `Tranche 1 trim completed (${ledgerAudit.recentSharesSold} shares sold). Holding core balance of ${item.quantity} shares; final exit triggers below ${weeklyTrendLabel} at ₹${Number(weeklyTrendMa || 0).toFixed(2)}.`;
     } else if (isT2Ready) {
-      explanation = `Structural trend breakdown below 30-week SMA (CMP ₹${item.currentPrice.toFixed(2)} vs SMA ₹${stagedExitPlan.tranche2?.triggerPrice}). Review final Tranche 2 exit of remaining ${suggestedSellQuantity} shares.`;
-    } else if (pnlFromLatestBuyPct <= -8.0 && state === 'TECHNICAL_TRIM_CANDIDATE') {
-      explanation = `Hard risk circuit-breaker: Position is down ${Math.abs(pnlFromLatestBuyPct)}% from entry (CMP ₹${item.currentPrice.toFixed(2)} vs entry ₹${latestBuyPrice.toFixed(2)}), exceeding the 8.0% risk buffer. Review defensive Tranche 1 trim (${suggestedSellQuantity} shares).`;
+      explanation = `Structural trend breakdown below ${weeklyTrendLabel} (CMP ₹${item.currentPrice.toFixed(2)}). Review exit of remaining ${suggestedSellQuantity} shares.`;
     } else if (state === 'PORTFOLIO_RISK_TRIM') {
       explanation = `Position weight is ${currentWeightPct.toFixed(2)}%, above your ${config.maxPositionWeightPct}% risk ceiling. The system calculates trimming ${suggestedSellQuantity} shares to return allocation to target ceiling.`;
-    } else if (isStopFloorBreached && state === 'TECHNICAL_TRIM_CANDIDATE') {
-      const dropPct = stopFloorPrice > 0 ? (((stopFloorPrice - item.currentPrice) / stopFloorPrice) * 100).toFixed(1) : '—';
-      explanation = `Trailing stop floor breached! Live CMP ₹${item.currentPrice.toFixed(2)} is ${dropPct}% below stop floor ₹${stopFloorPrice.toFixed(2)}. Review selling ${suggestedSellQuantity} shares (${stagedExitPlan.catchUpSellQuantity > stagedExitPlan.tranche1?.targetShares ? 'staged multi-tranche catch-up' : 'Tranche 1 trim'}); no order is placed automatically.`;
-    } else if (has4RedBreakdown && state === 'TECHNICAL_TRIM_CANDIDATE') {
-      explanation = `Short-term breakdown: 4 consecutive daily red candles closed below 21-day EMA (${item.distanceToDailyEma21Pct}% below EMA). Review trimming Tranche 1 (${suggestedSellQuantity} shares) to de-risk.`;
     } else if (compoundingShield.isActive) {
       explanation = isIpoHolding
-        ? (hasProfitCushion
-            ? `Adaptive IPO Shield Active: Trading safely above adaptive trailing floor (+${item.bufferToTrailingFloorPct}% buffer to stop ₹${item.trailingFloorPrice}).`
-            : `Adaptive IPO Shield Active: Catastrophe GTT at ₹${stagedExitPlan.tranche1?.triggerPrice} (-15% intraday) / Friday close exit at ₹${stagedExitPlan.tranche1?.weeklyTriggerPrice} (-10%).`)
-        : (hasProfitCushion
-            ? `Compounding Active: Holding 100% above 30w-SMA (₹${Number(item.sma30Week || 0).toFixed(2)}). Catastrophe GTT at ₹${stagedExitPlan.tranche1?.triggerPrice} (-7% wick buffer).`
-            : `Above catastrophe GTT (₹${overallAvgPrice > 0 ? (overallAvgPrice * 0.85).toFixed(2) : '—'}) / Friday -10% (₹${overallAvgPrice > 0 ? (overallAvgPrice * 0.90).toFixed(2) : '—'}). Hold 100%.`);
-    } else if (state === 'TECHNICAL_TRIM_CANDIDATE') {
-      explanation = `Three completed weekly closes are below a falling 30-week average (CMP ₹${item.currentPrice} vs SMA ₹${item.sma30Week?.toFixed(1)}). Review trimming Tranche 1 (${suggestedSellQuantity} shares) while letting core position ride.`;
-    } else if (state === 'FUNDAMENTAL_TRIM_CANDIDATE') {
-      const patDrop = item.fundamentals?.yoyPatGrowthPct;
-      const patNote = patDrop !== null && patDrop !== undefined ? ` (YoY PAT ${patDrop > 0 ? `+${patDrop}%` : `${patDrop}%`})` : '';
-      explanation = `Fundamentals show earnings deterioration (${item.fundamentals?.opmTrendDirection?.toLowerCase()} margins at ${item.fundamentals?.latestOpmPct || '—'}%${patNote}). Review trimming ${suggestedSellQuantity} shares in line with earnings deceleration.`;
+        ? `Adaptive IPO Shield Active: Dynamic -${stopPctLabel}% (1.5σ) disaster GTT at ₹${stagedExitPlan.tranche1?.triggerPrice}.`
+        : `Compounding Active: Holding 100% above ${weeklyTrendLabel} (₹${Number(weeklyTrendMa || 0).toFixed(2)}). Dynamic disaster GTT at ₹${stagedExitPlan.tranche1?.triggerPrice} (-${stopPctLabel}% 1.5σ cost).`;
     } else if (state === 'FULL_EXIT_CANDIDATE') {
-      if (hasKnownCostBasis && overallPnlPct <= -15.0) {
-        explanation = `-15% Catastrophe GTT Breached: Down ${overallPnlPct}% vs Avg ₹${overallAvgPrice.toFixed(2)}. Exit 100% (${suggestedSellQuantity} shs).`;
-      } else if (isWeeklyBelow10Pct) {
-        explanation = `-10% Friday Weekly Close Failure: Closed week at ₹${item.weeklyClose?.toFixed(2)} vs Avg ₹${overallAvgPrice.toFixed(2)}. Exit 100% (${suggestedSellQuantity} shs).`;
-      } else if (is2WkBelowSma30) {
-        explanation = `${item.weeksBelowAverage >= 2 ? '2 Consecutive Weekly Closes' : 'Confirmed Trend Break'} Below 30w-SMA (₹${Number(item.sma30Week || 0).toFixed(2)}). Exit 100% (${suggestedSellQuantity} shs).`;
+      if (isDisasterGttBreached) {
+        explanation = `-${stopPctLabel}% (1.5σ) Disaster GTT Breached: Down ${overallPnlPct}% vs Avg ₹${overallAvgPrice.toFixed(2)}. Exit 100% (${suggestedSellQuantity} shs).`;
+      } else if (is2WkBelowTrend) {
+        explanation = `2 Consecutive Weekly Closes Below ${weeklyTrendLabel} (₹${Number(weeklyTrendMa || 0).toFixed(2)}). Exit 100% (${suggestedSellQuantity} shs).`;
       } else {
-        explanation = `Bearish breakdown with fundamental deterioration. Exit 100% (${suggestedSellQuantity} shs).`;
+        explanation = `Bearish breakdown with fundamental deterioration below ${weeklyTrendLabel}. Exit 100% (${suggestedSellQuantity} shs).`;
       }
     } else if (state === 'WATCH') {
-      explanation = `1 weekly close below 30w-SMA (₹${Number(item.sma30Week || 0).toFixed(2)}). Awaiting 2nd Friday close before exit.`;
+      explanation = `1 weekly close below ${weeklyTrendLabel} (₹${Number(weeklyTrendMa || 0).toFixed(2)}). Awaiting 2nd Friday close before exit.`;
     } else {
-      explanation = hasProfitCushion
-        ? `Healthy winner (+${overallPnlPct}%): Hold 100% through daily noise above 30w-SMA (₹${Number(item.sma30Week || 0).toFixed(2)}). Catastrophe GTT ₹${stagedExitPlan.tranche1?.triggerPrice}.`
-        : `Above catastrophe GTT (₹${overallAvgPrice > 0 ? (overallAvgPrice * 0.85).toFixed(2) : '—'}) / Friday -10% (₹${overallAvgPrice > 0 ? (overallAvgPrice * 0.90).toFixed(2) : '—'}). Hold 100%.`;
+      explanation = `Above ${weeklyTrendLabel} (₹${Number(weeklyTrendMa || 0).toFixed(2)}). Hold 100% through daily noise; dynamic disaster GTT ₹${stagedExitPlan.tranche1?.triggerPrice} (-${stopPctLabel}% 1.5σ cost).`;
     }
 
     return {
@@ -885,9 +841,11 @@ export function buildPortfolioSummary(analyses) {
 }
 
 /**
- * Single Canonical Catastrophe-GTT & Weekly-Close Alert Resolver (Option A / OptA2).
- * Separates broker intraday catastrophe GTT (noise-buffered) from Friday close exit alerts,
- * guarantees 100% parity with Sell Analysis, and resets legacy non-Option-A GTT tiers cleanly.
+ * Single Canonical Disaster-GTT & Weekly-Close Alert Resolver (Plan_B · v8.6.1).
+ * Separates non-trailing broker disaster GTT (dynamic 1.5σ(63d) volatility stop clamped 15%–45% from cost)
+ * from the primary structural exit (2 consecutive Friday closes < 40w-SMA / 200-DMA).
+ * Resets all legacy trailing/tight/fixed tiers (INITIAL_8PCT, INITIAL_15PCT, SMA30_TREND_EXIT, CATASTROPHE_30PCT) cleanly.
+ * Uses a 2% deadband once active on CATASTROPHE_VOL_SIGMA so minor daily volatility jitter never spams GTT amendments.
  */
 export function resolveCanonicalGttOrder(a, activeGtt = null) {
   const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
@@ -899,46 +857,34 @@ export function resolveCanonicalGttOrder(a, activeGtt = null) {
 
   const ema50 = round2(a.ema50 || a.daily21Ema?.ema50 || 0);
   const sma30 = round2(a.sma30Week || a.sma30 || 0);
-  const atrFloor = round2(a.trailingFloorPrice || a.chandelierStopPrice || 0);
+  const sma40 = round2(a.sma40Week || a.sma40 || 0);
+  const weeklyMa = sma40 > 0 ? sma40 : sma30;
+  const weeklyMaLabel = sma40 > 0 ? '40w-SMA' : '30w-SMA';
+
+  const rawStop = Number(a.disasterStopPct ?? a.stagedExitPlan?.disasterStopPct);
+  const disasterStopPct = Number.isFinite(rawStop) && rawStop > 0
+    ? Number(Math.min(0.45, Math.max(0.15, rawStop)).toFixed(4))
+    : 0.30;
+  const dailyVolPct = a.dailyVolPct !== null && a.dailyVolPct !== undefined && Number.isFinite(Number(a.dailyVolPct))
+    ? Number(Number(a.dailyVolPct).toFixed(2))
+    : null;
+  const stopPctLabel = (disasterStopPct * 100).toFixed(1);
 
   const t1Trigger = round2(a.stagedExitPlan?.tranche1?.triggerPrice || a.tranche1Trigger || 0);
-  const hasProfitCushion = avg <= 0 || pnlPct >= 15;
-
-  let action = 'MAINTAIN GTT SL';
-  let actionType = 'MAINTAIN';
-  let targetSlPrice = 0;
   const targetQty = qty;
-  let trancheStage = 'CATASTROPHE GTT (-15%)';
-  let tier = 'INITIAL_15PCT';
-  let reason = '';
-  let badgeColor = 'amber';
-  let weeklyExitPrice = 0;
-  let weeklyExitRule = '';
-
-  if (hasProfitCushion) {
-    targetSlPrice = resolveWinnerStopTarget({ cmp, avg, sma30, atrFloor, t1Trigger });
-    weeklyExitPrice = sma30 > 0 ? sma30 : targetSlPrice;
-    weeklyExitRule = '2 Fri closes < 30w-SMA';
-    const isAvgFloorActive = avg > 0 && sma30 > 0 && round2(avg * 0.85) > round2(sma30 * 0.93);
-    trancheStage = isAvgFloorActive ? '30W-SMA EXIT · -15% AVG CAT. GTT' : '30W-SMA EXIT · -7% CAT. GTT';
-    tier = 'SMA30_TREND_EXIT';
-    action = isAvgFloorActive ? 'SET CAT. GTT -> -15% AVG (100%)' : 'SET CAT. GTT -> 30W-SMA -7% (100%)';
-    actionType = 'AMEND_CORE_RUNNER';
-    badgeColor = 'cyan';
-    reason = isAvgFloorActive
-      ? `Winner (+${pnlPct.toFixed(1)}%): Close alert 2 Fri < 30w-SMA (₹${weeklyExitPrice.toFixed(2)}). Catastrophe GTT at ₹${targetSlPrice.toFixed(2)} (-15% vs avg; 30w-SMA lags).`
-      : `Winner (+${pnlPct.toFixed(1)}%): Close alert 2 Fri < 30w-SMA (₹${weeklyExitPrice.toFixed(2)}). Catastrophe GTT at ₹${targetSlPrice.toFixed(2)} (-7% wick buffer below 30w-SMA).`;
-  } else {
-    targetSlPrice = avg > 0 ? round2(avg * 0.85) : (t1Trigger > 0 ? t1Trigger : round2(cmp * 0.85));
-    weeklyExitPrice = avg > 0 ? round2(avg * 0.90) : (cmp > 0 ? round2(cmp * 0.90) : targetSlPrice);
-    weeklyExitRule = 'Fri close <= -10%';
-    trancheStage = 'CATASTROPHE GTT (-15%) · FRI -10%';
-    tier = 'INITIAL_15PCT';
-    action = 'SET CAT. GTT -> -15% (100%)';
-    actionType = 'SET_INITIAL';
-    badgeColor = 'amber';
-    reason = `Unproven (< +15% gain): Catastrophe GTT at ₹${targetSlPrice.toFixed(2)} (-15% intraday); exit alert at ₹${weeklyExitPrice.toFixed(2)} (-10% Friday close).`;
-  }
+  const tier = 'CATASTROPHE_VOL_SIGMA';
+  const stopMult = 1 - disasterStopPct;
+  const targetSlPrice = avg > 0 ? round2(avg * stopMult) : (t1Trigger > 0 ? t1Trigger : round2(cmp * stopMult));
+  const weeklyExitPrice = weeklyMa > 0 ? weeklyMa : targetSlPrice;
+  const weeklyExitRule = `2 Fri closes < ${weeklyMaLabel}`;
+  const isWinner = avg <= 0 || pnlPct >= 15;
+  const trancheStage = isWinner
+    ? `${weeklyMaLabel.toUpperCase()} EXIT · -${stopPctLabel}% (1.5σ) GTT`
+    : `DISASTER GTT (-${stopPctLabel}% · 1.5σ) · ${weeklyMaLabel.toUpperCase()}`;
+  let action = `SET DISASTER GTT -> -${stopPctLabel}% COST (1.5σ · 100%)`;
+  const actionType = isWinner ? 'AMEND_CORE_RUNNER' : 'SET_INITIAL';
+  const badgeColor = isWinner ? 'cyan' : 'amber';
+  let reason = `Primary exit: 2 Fri closes < ${weeklyMaLabel} (₹${weeklyExitPrice.toFixed(2)}). Dynamic 1.5σ(63d) disaster GTT at ₹${targetSlPrice.toFixed(2)} (-${stopPctLabel}% cost${dailyVolPct !== null ? `, σ=${dailyVolPct.toFixed(2)}%/d` : ''}, non-trailing).`;
 
   const activeGttPrice = activeGtt && Number(activeGtt.triggerPrice) > 0 ? round2(Number(activeGtt.triggerPrice)) : null;
   const activeGttQty = activeGtt && Number(activeGtt.targetQty) > 0 ? Number(activeGtt.targetQty) : null;
@@ -950,15 +896,8 @@ export function resolveCanonicalGttOrder(a, activeGtt = null) {
   const isActiveGttInvalidAboveCmp = Boolean(
     activeGttPrice !== null && cmp > 0 && activeGttPrice >= cmp && targetSlPrice < cmp
   );
-  const isTierTransition = Boolean(activeGtt?.tier && activeGtt.tier !== tier);
 
-  // Only ratchet upward on valid, SAME canonical-tier GTTs; NEVER lock legacy INITIAL_8PCT / INITIAL_10PCT / BREAKEVEN_LOCK above Option A.
-  if (!isLegacyGttTier && !isTierTransition && !isActiveGttInvalidAboveCmp && !hasPostGttCorpAction && cmp > 0 && targetSlPrice < cmp) {
-    if (activeGttPrice !== null && targetSlPrice < activeGttPrice && activeGttPrice < cmp) {
-      targetSlPrice = activeGttPrice;
-    }
-  }
-
+  // Plan_B disaster GTT is anchored to avg * (1 - clamp(1.5σ_63d, 15%–45%)) — NEVER ratchet trailing stops intraday.
   const isPriceBelowCatGtt = cmp > 0 && targetSlPrice > 0 && cmp <= targetSlPrice;
   const isMidWeekWatch = Boolean(
     !isPriceBelowCatGtt && weeklyExitPrice > 0 && cmp > 0 && cmp <= weeklyExitPrice
@@ -971,9 +910,14 @@ export function resolveCanonicalGttOrder(a, activeGtt = null) {
   let slDeltaPct = 0;
   let isActionRequired = true;
 
-  const formatSignedRupees = (val) => `${val >= 0 ? '+' : '-'}₹${Math.abs(val).toFixed(2)}`;
+  const formatSignedRupees = (v) => `${v >= 0 ? '+' : '-'}₹${Math.abs(v).toFixed(2)}`;
+  // 2% deadband once already on CATASTROPHE_VOL_SIGMA prevents daily 0.2% σ jitter from spamming broker edits;
+  // legacy tier resets keep the tighter 0.5% / ₹0.50 threshold so stale fixed/trailing orders convert immediately.
+  const resetDeadband = activeGttPrice !== null
+    ? (isLegacyGttTier ? Math.max(0.50, activeGttPrice * 0.005) : Math.max(1.0, activeGttPrice * 0.02))
+    : 0;
   const hasMeaningfulReset = activeGttPrice !== null
-    && Math.abs(targetSlPrice - activeGttPrice) >= Math.max(0.50, activeGttPrice * 0.005);
+    && Math.abs(targetSlPrice - activeGttPrice) >= resetDeadband;
 
   if (isConfirmedExit) {
     gttStatus = 'STOP_BREACHED_SELL_NOW';
@@ -981,7 +925,7 @@ export function resolveCanonicalGttOrder(a, activeGtt = null) {
     gttStatusBadge = 'rose';
     isActionRequired = true;
     action = 'EXECUTE 100% EXIT NOW';
-    reason = `FULL EXIT TRIGGERED: Exit 100% (${targetQty} shs) at CMP ₹${cmp.toFixed(2)} (Cat. GTT ₹${targetSlPrice.toFixed(2)} / Fri alert ₹${weeklyExitPrice.toFixed(2)}).`;
+    reason = `FULL EXIT TRIGGERED: Exit 100% (${targetQty} shs) at CMP ₹${cmp.toFixed(2)} (1.5σ Disaster GTT ₹${targetSlPrice.toFixed(2)} [-${stopPctLabel}%] / ${weeklyMaLabel} ₹${weeklyExitPrice.toFixed(2)}).`;
   } else if (!activeGttPrice) {
     gttStatus = 'ACTION_REQUIRED_NEW';
     gttStatusLabel = 'ACTION: SET NEW GTT';
@@ -1004,35 +948,27 @@ export function resolveCanonicalGttOrder(a, activeGtt = null) {
     gttStatusLabel = `RESET LEGACY (${formatSignedRupees(slDelta)})`;
     gttStatusBadge = slDelta < 0 ? 'amber' : 'cyan';
     isActionRequired = true;
-    reason = `Legacy ${activeGtt.tier} GTT (₹${activeGttPrice.toFixed(2)}) reset to Option A ${tier === 'SMA30_TREND_EXIT' ? '30w-SMA -7% Cat. GTT' : '-15% Cat. GTT'} at ₹${targetSlPrice.toFixed(2)} (${targetQty} shs). Fri alert: ₹${weeklyExitPrice.toFixed(2)} (${weeklyExitRule}).`;
-  } else if (isTierTransition && hasMeaningfulReset) {
-    slDelta = round2(targetSlPrice - activeGttPrice);
-    slDeltaPct = round2(((targetSlPrice - activeGttPrice) / activeGttPrice) * 100);
-    gttStatus = 'ACTION_REQUIRED_AMEND';
-    gttStatusLabel = tier === 'SMA30_TREND_EXIT' ? 'AMEND GTT (30W-SMA -7%)' : 'AMEND GTT (-15% CAT.)';
-    gttStatusBadge = 'cyan';
-    isActionRequired = true;
-    reason = `${tier === 'SMA30_TREND_EXIT' ? `Graduated to Winner (+${pnlPct.toFixed(1)}%)` : 'Returned below +15% cushion'}: Update Cat. GTT from ₹${activeGttPrice.toFixed(2)} to ₹${targetSlPrice.toFixed(2)} (${targetQty} shs). Fri alert: ₹${weeklyExitPrice.toFixed(2)} (${weeklyExitRule}).`;
-  } else if (targetSlPrice >= round2(activeGttPrice * 1.005) || (activeGttQty !== null && activeGttQty !== targetQty)) {
+    reason = `Legacy ${activeGtt.tier} GTT (₹${activeGttPrice.toFixed(2)}) reset to Plan_B 1.5σ disaster GTT ₹${targetSlPrice.toFixed(2)} (-${stopPctLabel}% cost, ${targetQty} shs). Primary exit: ₹${weeklyExitPrice.toFixed(2)} (${weeklyExitRule}).`;
+  } else if (hasMeaningfulReset || (activeGttQty !== null && activeGttQty !== targetQty)) {
     slDelta = round2(targetSlPrice - activeGttPrice);
     slDeltaPct = round2(((targetSlPrice - activeGttPrice) / activeGttPrice) * 100);
     gttStatus = 'ACTION_REQUIRED_AMEND';
     gttStatusLabel = Math.abs(slDelta) >= 0.5 ? `AMEND GTT (${formatSignedRupees(slDelta)})` : `AMEND GTT (${targetQty} shs)`;
-    gttStatusBadge = 'emerald';
+    gttStatusBadge = slDelta >= 0 ? 'emerald' : 'amber';
     isActionRequired = true;
-    reason = `GTT Amendment: Catastrophe trigger ₹${targetSlPrice.toFixed(2)} for ${targetQty} shs (Broker: ₹${activeGttPrice.toFixed(2)}). ${reason}`;
+    reason = `GTT Update: 1.5σ disaster GTT ₹${targetSlPrice.toFixed(2)} (-${stopPctLabel}% cost) for ${targetQty} shs (Broker: ₹${activeGttPrice.toFixed(2)}). ${reason}`;
   } else if (isMidWeekWatch) {
     gttStatus = 'WATCH_WEEKLY_CLOSE';
     gttStatusLabel = 'WATCH (AWAIT FRI CLOSE)';
     gttStatusBadge = 'amber';
     isActionRequired = false;
-    reason = `Mid-week test below Fri alert ₹${weeklyExitPrice.toFixed(2)} (${weeklyExitRule}). Catastrophe GTT remains at ₹${targetSlPrice.toFixed(2)}.`;
+    reason = `Mid-week test below ${weeklyMaLabel} ₹${weeklyExitPrice.toFixed(2)} (${weeklyExitRule}). Dynamic 1.5σ disaster GTT remains at ₹${targetSlPrice.toFixed(2)} (-${stopPctLabel}% cost).`;
   } else {
     gttStatus = 'UP_TO_DATE';
     gttStatusLabel = 'IN SYNC (ACTIVE)';
     gttStatusBadge = 'slate';
     isActionRequired = false;
-    reason = `Cat. GTT Active: ₹${activeGttPrice.toFixed(2)} (${targetQty} shs). Fri close alert: ₹${weeklyExitPrice.toFixed(2)} (${weeklyExitRule}).`;
+    reason = `Disaster GTT Active: ₹${activeGttPrice.toFixed(2)} (${targetQty} shs, -${stopPctLabel}% · 1.5σ). Primary exit: ₹${weeklyExitPrice.toFixed(2)} (${weeklyExitRule}).`;
   }
 
   const distanceToSlPct = cmp > 0 && targetSlPrice > 0 ? Number((((cmp - targetSlPrice) / cmp) * 100).toFixed(2)) : 0;
@@ -1050,6 +986,8 @@ export function resolveCanonicalGttOrder(a, activeGtt = null) {
     val,
     pnlPct,
     targetSlPrice,
+    disasterStopPct,
+    dailyVolPct,
     weeklyExitPrice,
     weeklyExitRule,
     isMidWeekWatch,
@@ -1068,6 +1006,7 @@ export function resolveCanonicalGttOrder(a, activeGtt = null) {
     rationale: reason,
     ema50,
     sma30,
+    sma40,
     weinsteinStage: a.weinsteinStage || 2,
     sector: a.sector ? normalizeSector(a.sector) : resolveEquitySector({ meta: a, fundamentals: a.fundamentals, name: a.name, symbol: a.symbol }),
     activeGttPrice,

@@ -89,8 +89,8 @@ export default function ActionPlanModal({ isOpen, onClose }) {
   const filteredStopLossActions = useMemo(() => {
     if (stopLossFilter === 'ACTION_REQUIRED') return stopLossActions.filter(a => a.isActionRequired);
     if (stopLossFilter === 'AMEND') return stopLossActions.filter(a => a.gttStatus === 'ACTION_REQUIRED_AMEND');
-    if (stopLossFilter === 'CORE_RUNNER') return stopLossActions.filter(a => a.tier === 'SMA30_TREND_EXIT' || a.tier === 'TRANCHE2_CORE_RUNNER' || a.actionType === 'AMEND_CORE_RUNNER');
-    if (stopLossFilter === 'INITIAL') return stopLossActions.filter(a => a.tier === 'INITIAL_15PCT' || a.actionType === 'SET_INITIAL');
+    if (stopLossFilter === 'CORE_RUNNER') return stopLossActions.filter(a => (a.tier === 'CATASTROPHE_VOL_SIGMA' || a.tier === 'CATASTROPHE_30PCT') && (Number(a.pnlPct) || 0) >= 15 || a.tier === 'SMA30_TREND_EXIT' || a.tier === 'TRANCHE2_CORE_RUNNER' || a.actionType === 'AMEND_CORE_RUNNER');
+    if (stopLossFilter === 'INITIAL') return stopLossActions.filter(a => (a.tier === 'CATASTROPHE_VOL_SIGMA' || a.tier === 'CATASTROPHE_30PCT') && (Number(a.pnlPct) || 0) < 15 || a.tier === 'INITIAL_15PCT' || a.actionType === 'SET_INITIAL');
     if (stopLossFilter === 'NEW_GTT') return stopLossActions.filter(a => a.gttStatus === 'ACTION_REQUIRED_NEW');
     if (stopLossFilter === 'UP_TO_DATE') return stopLossActions.filter(a => a.gttStatus === 'UP_TO_DATE');
     if (stopLossFilter === 'NEAR_SL') return stopLossActions.filter(a => a.isNearSl);
@@ -1188,7 +1188,7 @@ export default function ActionPlanModal({ isOpen, onClose }) {
                 <div className="reports-subcard rounded-2xl border border-cyan-500/30 p-3 bg-cyan-500/5">
                   <div className="flex items-center justify-between">
                     <span className="text-[11px] font-bold text-cyan-600 dark:text-cyan-400 uppercase tracking-wider block">
-                      Core 30W-SMA
+                      Core 40W-SMA
                     </span>
                     <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-600 dark:text-cyan-300">
                       Runners
@@ -1198,7 +1198,7 @@ export default function ActionPlanModal({ isOpen, onClose }) {
                     {summary.stopLossSummary?.coreRunnersCount ?? 0}
                   </span>
                   <span className="text-[10px] text-[var(--text-muted)] block mt-0.5">
-                    Tranche 1 locked · 30w-SMA
+                    2-Wk close &lt; 40w-SMA · 1.5σ GTT
                   </span>
                 </div>
 
@@ -1215,7 +1215,7 @@ export default function ActionPlanModal({ isOpen, onClose }) {
                     {summary.stopLossSummary?.nearStopCount ?? 0}
                   </span>
                   <span className="text-[10px] text-[var(--text-muted)] block mt-0.5">
-                    Close to stop loss trigger
+                    Close to disaster GTT trigger
                   </span>
                 </div>
               </div>
@@ -1228,7 +1228,7 @@ export default function ActionPlanModal({ isOpen, onClose }) {
                     <div>
                       <span className="font-bold">Broker Action Required: </span>
                       <span>
-                        {summary.stopLossSummary.actionRequiredCount} holding(s) need Catastrophe GTTs set or reset in Zerodha/Groww ({summary.stopLossSummary.amendGttCount ?? 0} amendments{(summary.stopLossSummary.legacyResetCount ?? 0) > 0 ? ` · ${summary.stopLossSummary.legacyResetCount} legacy resets` : ''}, {summary.stopLossSummary.newGttCount ?? 0} new entries).
+                        {summary.stopLossSummary.actionRequiredCount} holding(s) need Disaster GTTs set or reset in Zerodha/Groww ({summary.stopLossSummary.amendGttCount ?? 0} amendments{(summary.stopLossSummary.legacyResetCount ?? 0) > 0 ? ` · ${summary.stopLossSummary.legacyResetCount} legacy resets` : ''}, {summary.stopLossSummary.newGttCount ?? 0} new entries).
                       </span>
                     </div>
                   </div>
@@ -1252,15 +1252,15 @@ export default function ActionPlanModal({ isOpen, onClose }) {
                 </div>
               )}
 
-              {/* Concise GTT Protocol Strip (100% Unified with Sell Analysis) */}
+              {/* Concise GTT Protocol Strip (Plan_B v8.6.1) */}
               <div className="px-3.5 py-2.5 rounded-2xl border border-indigo-500/30 bg-indigo-500/10 flex flex-wrap items-center justify-between gap-3 text-[11px]">
                 <div className="flex items-center gap-2 font-bold text-[var(--text-primary)]">
                   <ShieldCheck className="w-4 h-4 text-indigo-500 shrink-0" />
-                  <span>Unified 100% GTT</span>
+                  <span>Plan_B Low-Churn Exit</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-4 text-[var(--text-muted)]">
-                  <span><strong className="text-amber-600 dark:text-amber-400">&lt; +15% Gain:</strong> Cat. GTT -15% intra · Alert -10% Fri</span>
-                  <span><strong className="text-cyan-600 dark:text-cyan-400">≥ +15% Winner:</strong> Cat. GTT 30w-SMA -7% (min -15% avg) · Alert 2 Fri &lt; 30w-SMA</span>
+                  <span><strong className="text-cyan-600 dark:text-cyan-400">Primary Exit:</strong> 2 Fri closes &lt; 40w-SMA (200-DMA)</span>
+                  <span><strong className="text-amber-600 dark:text-amber-400">Disaster GTT:</strong> Dynamic 1.5σ(63d) cost (15%–45% · 2% band)</span>
                 </div>
               </div>
 
@@ -1300,7 +1300,7 @@ export default function ActionPlanModal({ isOpen, onClose }) {
                       : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                   }`}
                 >
-                  30w-SMA Winners ({stopLossActions.filter(a => a.tier === 'SMA30_TREND_EXIT').length})
+                  40w-SMA Winners ({stopLossActions.filter(a => ((a.tier === 'CATASTROPHE_VOL_SIGMA' || a.tier === 'CATASTROPHE_30PCT') && (Number(a.pnlPct) || 0) >= 15) || a.tier === 'SMA30_TREND_EXIT').length})
                 </button>
                 <button
                   type="button"
@@ -1311,7 +1311,7 @@ export default function ActionPlanModal({ isOpen, onClose }) {
                       : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                   }`}
                 >
-                  Initial Cat. GTT -15% ({stopLossActions.filter(a => a.tier === 'INITIAL_15PCT').length})
+                  Disaster GTT 1.5σ ({stopLossActions.filter(a => ((a.tier === 'CATASTROPHE_VOL_SIGMA' || a.tier === 'CATASTROPHE_30PCT') && (Number(a.pnlPct) || 0) < 15) || a.tier === 'INITIAL_15PCT').length})
                 </button>
                 <button
                   type="button"
@@ -1393,10 +1393,10 @@ export default function ActionPlanModal({ isOpen, onClose }) {
                       <th className="py-2.5 px-3 text-right">Cost Basis</th>
                       <th className="py-2.5 px-3 text-right">P&L %</th>
                       <th className="py-2.5 px-3 text-right text-slate-400">Active GTT</th>
-                      <th className="py-2.5 px-3 text-right text-amber-500 dark:text-amber-400">Cat. GTT (Qty)</th>
+                      <th className="py-2.5 px-3 text-right text-amber-500 dark:text-amber-400">Disaster GTT (Qty)</th>
                       <th className="py-2.5 px-3 text-right text-emerald-500">Delta</th>
                       <th className="py-2.5 px-3 text-right">Buffer</th>
-                      <th className="py-2.5 px-3">Execution Guidance & Rationale</th>
+                      <th className="py-2.5 px-3">Primary Exit & Rationale</th>
                       <th className="py-2.5 px-3 text-center">Sync Action</th>
                     </tr>
                   </thead>
@@ -1441,7 +1441,7 @@ export default function ActionPlanModal({ isOpen, onClose }) {
                                 </span>
                               ) : sla.actionType === 'AMEND_CORE_RUNNER' ? (
                                 <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border bg-cyan-500/20 text-cyan-600 dark:text-cyan-300 border-cyan-500/40 animate-pulse flex items-center gap-1 w-fit">
-                                  <span>CAT. GTT → 30W-SMA -7%</span>
+                                  <span>DISASTER GTT (-{sla.disasterStopPct ? (sla.disasterStopPct * 100).toFixed(1) : '30.0'}%)</span>
                                 </span>
                               ) : sla.actionType === 'SET_TRANCHE1_TRIM' ? (
                                 <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border bg-purple-500/20 text-purple-600 dark:text-purple-300 border-purple-500/40 animate-pulse flex items-center gap-1 w-fit">
@@ -1458,7 +1458,7 @@ export default function ActionPlanModal({ isOpen, onClose }) {
                                 </span>
                               ) : sla.gttStatus === 'ACTION_REQUIRED_NEW' ? (
                                 <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border bg-amber-500/20 text-amber-600 dark:text-amber-300 border-amber-500/40 flex items-center gap-1 w-fit">
-                                  <span>SET CAT. GTT (-15%)</span>
+                                  <span>SET GTT (-{sla.disasterStopPct ? (sla.disasterStopPct * 100).toFixed(1) : '30.0'}% · 1.5σ)</span>
                                 </span>
                               ) : (
                                 <span className="text-[10px] font-mono font-medium px-2 py-0.5 rounded-full border bg-slate-500/10 text-[var(--text-muted)] border-slate-500/20 flex items-center gap-1 w-fit">

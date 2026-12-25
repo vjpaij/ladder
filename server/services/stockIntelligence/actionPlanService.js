@@ -29,7 +29,13 @@ import { calculateMarketOpportunity } from './marketOpportunityEngine.js';
 import { resolveCanonicalBaseSymbol } from './symbolAliasService.js';
 import { loadScreenerBundleMap } from './screenerFundamentalsProvider.js';
 
-export const ACTION_PLAN_RULE_VERSION = 'v8.5.15';
+export const ACTION_PLAN_RULE_VERSION = 'v8.6.2';
+export const MAX_CORE_POSITIONS = 20;
+export const ELITE_TRANSITION_RANK_CAP = 10;
+export const ELITE_TRANSITION_MAX_MCAP_CR = 50000;
+export const ELITE_TRANSITION_MAX_AGE_WEEKS = 40;
+export const ELITE_TRANSITION_MAX_NEW_PER_PLAN = 5;
+export const ELITE_TRANSITION_SOFT_CEILING_BUFFER = 25;
 export { evaluateExtensionState };
 
 export function buildActionPlanCsv(plan = {}) {
@@ -40,7 +46,7 @@ export function buildActionPlanCsv(plan = {}) {
     'Shares',
     'CMP (INR)',
     'Est. Amount (INR)',
-    'Catastrophe GTT (INR)',
+    'Disaster GTT (INR)',
     'What To Do'
   ]];
 
@@ -48,20 +54,21 @@ export function buildActionPlanCsv(plan = {}) {
     const cmp = Number(b.cmp) || 0;
     const shares = Number(b.actionShares) || 0;
     const val = round2(b.actionValue || shares * cmp);
+    const stopDist = Math.min(0.45, Math.max(0.15, Number(b.disasterStopPct) || 0.30));
+    const stopPctLabel = (stopDist * 100).toFixed(1);
     const sl = b.isOwned
-      ? round2(b.sl > 0 ? b.sl : cmp * 0.85)
-      : round2(cmp > 0 ? cmp * 0.85 : b.sl);
-    const weeklySl = round2(cmp * 0.90);
+      ? round2(b.sl > 0 ? b.sl : cmp * (1 - stopDist))
+      : round2(cmp > 0 ? cmp * (1 - stopDist) : b.sl);
     const isTranche1 = String(b.actionType || '').includes('TRANCHE 1');
     const actionLabel = b.isOwned
       ? (isTranche1 ? 'BUY (50% PYRAMID)' : 'BUY (PYRAMID ADD)')
       : (isTranche1 ? 'BUY (50% TRANCHE 1)' : 'BUY (NEW)');
     const extTxt = b.extAbove30w ? ` (+${b.extAbove30w}% vs 30w-SMA)` : '';
     const whatToDo = b.isOwned
-      ? `Add ${shares} shs to existing position${isTranche1 ? ` (50% staged${extTxt})` : ''}; set Cat. GTT at ₹${sl.toFixed(2)}.`
+      ? `Add ${shares} shs to existing position${isTranche1 ? ` (50% staged${extTxt})` : ''}; keep 1.5σ Disaster GTT at ₹${sl.toFixed(2)} (-${stopPctLabel}% cost). Primary exit: 2 Fri < 40w-SMA.`
       : isTranche1
-        ? `Buy ${shares} shs (50% Tranche 1${extTxt}; hold 50% for 50-EMA dip or +4% breakout); set Cat. GTT ₹${sl.toFixed(2)} (-15% intra / ₹${weeklySl.toFixed(2)} Fri -10%).`
-        : `Buy ${shares} shs; set Cat. GTT ₹${sl.toFixed(2)} (-15% intra / ₹${weeklySl.toFixed(2)} Fri -10%).`;
+        ? `Buy ${shares} shs (50% Tranche 1${extTxt}; hold 50% for 50-EMA dip or +4% breakout); set 1.5σ Disaster GTT ₹${sl.toFixed(2)} (-${stopPctLabel}% cost). Primary exit: 2 Fri < 40w-SMA.`
+        : `Buy ${shares} shs; set 1.5σ Disaster GTT ₹${sl.toFixed(2)} (-${stopPctLabel}% cost). Primary exit: 2 Fri < 40w-SMA.`;
 
     rows.push([
       actionLabel,
@@ -802,21 +809,21 @@ export async function computeActionPlanBase({
       : 0;
     const targetAmount = round2(targetShares * cmp);
 
-    // Option A (OptA2) Catastrophe-GTT & Blended-Cost Stop Parity:
-    // Unproven fresh entries anchor 100% to -15% intraday catastrophe GTT (-10% Friday close exit alert).
-    // Owned additions check post-add blended cost: if blended gain drops < +15%, protect at least blendedCost * 0.85.
-    const existingSl = round2(heldAnalysis?.stagedExitPlan?.tranche1?.triggerPrice || heldAnalysis?.sma30Week || rawSl || cmp * 0.85);
+    // Plan_B (v8.6.1) Dynamic 1.5σ Volatility Disaster-GTT & Blended-Cost Stop Parity:
+    // Fresh entries anchor to stock-specific -clamp(1.5σ_63d, 15%–45%) Disaster GTT (primary exit: 2 Fri < 40w-SMA).
+    const sma40 = Number(x.sma40w ?? heldAnalysis?.sma40Week) || 0;
+    const sma30 = Number(x.sma30w ?? heldAnalysis?.sma30Week) || 0;
+    const rawCandStop = Number(heldAnalysis?.disasterStopPct ?? x.disasterStopPct);
+    const disasterStopPct = Number.isFinite(rawCandStop) && rawCandStop > 0 ? Math.min(0.45, Math.max(0.15, rawCandStop)) : 0.30;
+    const existingSl = round2(heldAnalysis?.stagedExitPlan?.tranche1?.triggerPrice || (avgPrice > 0 ? avgPrice * (1 - disasterStopPct) : cmp * (1 - disasterStopPct)));
     let sl = isOwned
       ? existingSl
-      : (cmp > 0 ? round2(cmp * 0.85) : round2(rawSl));
+      : (cmp > 0 ? round2(cmp * (1 - disasterStopPct)) : round2(rawSl));
     if (isOwned && targetShares > 0 && avgPrice > 0 && cmp > 0) {
       const blendedAvg = (heldQty * avgPrice + targetShares * cmp) / (heldQty + targetShares);
-      const blendedGainPct = ((cmp / blendedAvg) - 1) * 100;
-      if (blendedGainPct < 15) {
-        sl = round2(Math.min(cmp * 0.95, Math.max(existingSl, blendedAvg * 0.85)));
-      }
+      sl = round2(Math.min(cmp * 0.95, Math.max(existingSl, blendedAvg * (1 - disasterStopPct))));
     }
-    const slPct = cmp > 0 && sl > 0 ? round2(((sl - cmp) / cmp) * 100) : -15.0;
+    const slPct = cmp > 0 && sl > 0 ? round2(((sl - cmp) / cmp) * 100) : round2(-(disasterStopPct * 100));
 
     // Priority Rank Score (Canonical Fresh Stage-2 & Multibagger Opportunity Engine):
     // Mirrors buyAnalysisService.opportunityScore (+8 Fresh Stage-2 Sweet Spot) so non-extended early leaders lead Immediate Buys.
@@ -885,7 +892,12 @@ export async function computeActionPlanBase({
       cmp,
       sl,
       slPct,
-      weeklySl: cmp > 0 ? round2(cmp * 0.90) : 0,
+      disasterStopPct,
+      dailyVolPct: heldAnalysis?.dailyVolPct ?? x.dailyVolPct ?? null,
+      weeklySl: sma40 > 0 ? round2(sma40) : (sma30 > 0 ? round2(sma30) : (cmp > 0 ? round2(cmp * (1 - disasterStopPct)) : 0)),
+      sma40w: sma40 > 0 ? round2(sma40) : null,
+      weeksAbove30w: x.weeksAbove30w ?? null,
+      hasSufficientAgeHistory: Boolean(x.hasSufficientAgeHistory),
       extAbove30w: extState.ext30w ?? x.executiveStrategy?.extAbove30w ?? null,
       tgt,
       stance,
@@ -1063,33 +1075,35 @@ export async function computeActionPlanBase({
       // Skip if already flagged in exit or trim
       if (fullExitSells.some(s => s.symbol === a.symbol) || chandelierBreachSellItems.some(s => s.symbol === a.symbol) || regularTrimSells.some(s => s.symbol === a.symbol)) return;
 
+      const sma40 = Number(a.sma40Week) || 0;
       const sma30 = Number(a.sma30Week) || 0;
-      const isBelow30wSma = sma30 > 0 && cmp < sma30;
-      const isStage2 = (a.weinsteinStage === 2 || (sma30 > 0 && cmp >= sma30));
+      const trendMa = sma40 > 0 ? sma40 : sma30;
+      const trendMaLabel = sma40 > 0 ? '40W-SMA' : '30W-SMA';
+      const isBelowTrendMa = trendMa > 0 && cmp < trendMa;
+      const isStage2 = (a.weinsteinStage === 2 || (trendMa > 0 && cmp >= trendMa));
       const isInProfit = Number(a.pnlPct || 0) >= 0;
       const isCompoundingShield = a.compoundingShield?.active;
 
       // IRONCLAD CAPITAL PRESERVATION TENET:
       // NEVER prune a Stage 2 compounder, a profitable runner, or a healthy pilot entry just because position size is small (< ₹1 Lakh).
-      // High-momentum pilot starters and post-trim runners riding on house money belong in the Core Portfolio to be PYRAMIDED (scaled up).
-      if ((isStage2 || isInProfit || isCompoundingShield) && !isBelow30wSma && a.action !== 'SELL_ALL') {
+      if ((isStage2 || isInProfit || isCompoundingShield) && !isBelowTrendMa && a.action !== 'SELL_ALL') {
         return; // Retained and protected in Core Focus Portfolio!
       }
 
-      // M6 Respect: Never override M6 HOLD/WATCH with a mid-week daily dip below 30w-SMA
-      const confirmedWeeklyBreak = Number(a.weeksBelowAverage || 0) >= 2;
-      const isDormantLag = (a.compositeScore < 50 || a.mps < 50) && Number(a.pnlPct || 0) < -5.0 && a.weeklyClose > 0 && a.weeklyClose < sma30;
-      const isBreakdown = (confirmedWeeklyBreak && isBelow30wSma) || (a.weinsteinStage === 4 && Number(a.pnlPct || 0) < 0 && confirmedWeeklyBreak) || a.action === 'SELL_ALL';
+      // Plan_B Respect: Never override HOLD/WATCH with a mid-week daily dip below 40w-SMA
+      const confirmedWeeklyBreak = sma40 > 0 ? Number(a.weeksBelow40w || 0) >= 2 : Number(a.weeksBelowAverage || 0) >= 2;
+      const isDormantLag = (a.compositeScore < 50 || a.mps < 50) && Number(a.pnlPct || 0) < -5.0 && a.weeklyClose > 0 && a.weeklyClose < trendMa && confirmedWeeklyBreak;
+      const isBreakdown = (confirmedWeeklyBreak && isBelowTrendMa) || (a.weinsteinStage === 4 && Number(a.pnlPct || 0) < 0 && confirmedWeeklyBreak) || a.action === 'SELL_ALL';
 
       if (isBreakdown || isDormantLag) {
         const reason = isBreakdown
-          ? `Structural Breakdown Pruning: Price (₹${cmp.toFixed(2)}) is trading below 30-week SMA (₹${sma30.toFixed(2)}) in Stage ${a.weinsteinStage}. Liquidate 100% (${qty} shs) to cut losses and recycle capital into Stage 2 leaders.`
+          ? `Structural Breakdown Pruning: Price (₹${cmp.toFixed(2)}) closed 2 consecutive Fridays below ${trendMaLabel} (₹${trendMa.toFixed(2)}). Liquidate 100% (${qty} shs) to recycle capital into fresh Stage 2 leaders.`
           : `Portfolio Deadwood Pruning: Stagnant laggard in loss (MPS ${a.compositeScore || 50}, ${a.pnlPct}% P&L). Liquidate 100% (${qty} shs) to eliminate portfolio drag.`;
 
         const pItem = {
           executionGroup: '2b. ALGORITHMIC PRUNING (ELIMINATE CONFIRMED DEADWOOD)',
           actionType: 'SELL - PORTFOLIO PRUNING',
-          category: isBreakdown ? 'Structural Breakdown (< 30W-SMA)' : 'Dormant Laggard Pruning (MPS < 50)',
+          category: isBreakdown ? `Structural Breakdown (< ${trendMaLabel})` : 'Dormant Laggard Pruning (MPS < 50)',
           symbol: a.symbol,
           name: a.name,
           cmp,
@@ -1285,15 +1299,30 @@ export async function generateActionPlan({
     ? Math.max(0, Math.round(Number(paramDailyDeploymentCap)))
     : marketOpportunity.dynamicDeploymentBudget;
 
-  // In Opportunity Strike mode, buy capacity expands dynamically to fund qualifying Prime compounders
-  // In Staggered Accumulation mode, deployment is staged in measured daily batches (default: 5)
+  // Plan_B (v8.6.0): Cap daily buys at 3 (matches backtested maxBuysPerWk=3) and enforce 20-slot core portfolio cap via natural attrition.
   const effectiveMaxDailyBuys = paramMaxDailyBuys !== undefined && paramMaxDailyBuys !== null
     ? Math.max(1, Math.min(50, Math.round(Number(paramMaxDailyBuys))))
-    : (isStrikeMode ? 50 : (userConfig.maxDailyBuys ?? 5));
+    : (userConfig.maxDailyBuys ?? 3);
+
+  const maxCorePositions = Number(userConfig?.maxCorePositions) > 0
+    ? Math.round(Number(userConfig.maxCorePositions))
+    : MAX_CORE_POSITIONS;
+  const activeCoreCount = coreFocusHoldings.length;
+  let newSymbolsQueuedCount = 0;
+
+  const isBlockedNewSymbolForPlanB = (cand) => {
+    if (cand.isOwned) return null;
+    if (cand.mcap >= 50000) {
+      return `Large/Mega Cap (₹${Math.round(cand.mcap).toLocaleString('en-IN')} Cr ≥ ₹50k Cr): ~2.0% historical 2× odds; reserved for ₹1k–₹50k Cr leaders.`;
+    }
+    if (cand.hasSufficientAgeHistory && Number(cand.weeksAbove30w) > 40) {
+      return `Stale Stage-2 (${cand.weeksAbove30w}w > 40w continuously above 30w-SMA): Awaiting fresh base reset.`;
+    }
+    return null;
+  };
 
   // Sequential Multi-Buy Budget Deployment Pass (C_FullSize_Share55):
-  // Empirically proven across 5 NSE regimes (+11.8% Mean ROI, lower Max DD -16.0% vs -17.6%):
-  // Whenever >= 2 Strong Buys qualify and budget >= ₹2L, caps any single order at <= 55% of effectiveDeploymentCap
+  // Whenever >= 2 eligible candidates qualify and budget >= ₹2L, caps any single order at <= 55% of effectiveDeploymentCap
   // and eliminates the 45% starvation cliff (using a ₹50k floor) so cash deploys cleanly across top fresh leaders.
   let remainingCapital = totalPurchasingPower;
   let dailySpend = 0;
@@ -1304,9 +1333,57 @@ export async function generateActionPlan({
   const maxSectorSpend = Math.max(150000, totalPurchasingPower * 0.50); // Max 50% of total purchasing power in one sector
   const maxSectorBuys = 5; // Max 5 immediate funded buys in the same sector on the same day
 
+  const isDisqualifiedMicrocapOrPenny = (cand) => (
+    cand.cmp < 20
+    || (cand.mcap > 0 && cand.mcap < 1000)
+    || (cand.mcap > 0 && cand.mcap < minMcapFloor && cand.mps < 90 && !cand.isIpo)
+    || cand.sizing?.tierLabel?.includes('Microcap')
+  );
+
+  // Plan_B v8.6.2 Elite Transition Hatch (empirically verified: exp8b/8c 40-run MC):
+  // While holding >= maxCorePositions (20), block ordinary unowned stocks, but allow available cash
+  // to buy fresh Rank <= 10 STRONG_BUY leaders (₹1k–₹50k Cr, <= 40w Stage-2) at 1/20 slot size
+  // up to max 5 per plan and within soft anti-bloat ceiling (maxCorePositions + 25 = 45).
+  // Zero forced selling — natural 2 Fri < 40w-SMA exits steadily trim count back toward 20.
+  const eliteTransitionRankCap = Number(userConfig?.eliteTransitionRankCap) > 0
+    ? Math.round(Number(userConfig.eliteTransitionRankCap))
+    : ELITE_TRANSITION_RANK_CAP;
+  const eliteCeiling = Math.max(
+    maxCorePositions,
+    Number(userConfig?.eliteTransitionCeiling) > 0
+      ? Math.round(Number(userConfig.eliteTransitionCeiling))
+      : maxCorePositions + ELITE_TRANSITION_SOFT_CEILING_BUFFER
+  );
+  const eliteTransitionActive = activeCoreCount >= maxCorePositions && activeCoreCount < eliteCeiling;
+  const maxNewEliteSlotsThisPlan = eliteTransitionActive
+    ? Math.min(ELITE_TRANSITION_MAX_NEW_PER_PLAN, Math.max(0, eliteCeiling - activeCoreCount))
+    : 0;
+  const eliteTransitionSlotSizeINR = maxCorePositions > 0 && totalIndianEquityValuation > 0
+    ? Math.round(totalIndianEquityValuation / maxCorePositions)
+    : 0;
+
+  const eliteTransitionRankMap = new Map();
+  if (eliteTransitionActive && maxNewEliteSlotsThisPlan > 0) {
+    let rankCounter = 0;
+    for (const cand of candidateEvaluations) {
+      if (cand.isOwned) continue;
+      if (isDisqualifiedMicrocapOrPenny(cand)) continue;
+      if (isBlockedNewSymbolForPlanB(cand)) continue;
+      if (cand.sourceSignal !== 'STRONG_BUY') continue;
+      if (cand.targetAmount <= 0 || (cand.sizing && cand.sizing.alloc <= 0)) continue;
+      if (cand.mcap >= ELITE_TRANSITION_MAX_MCAP_CR) continue;
+      if (cand.hasSufficientAgeHistory && Number(cand.weeksAbove30w) > ELITE_TRANSITION_MAX_AGE_WEEKS) continue;
+      rankCounter += 1;
+      eliteTransitionRankMap.set(cand.symbol, rankCounter);
+      if (rankCounter >= eliteTransitionRankCap) break;
+    }
+  }
+
+  const availableNewSlots = Math.max(0, maxCorePositions - activeCoreCount);
   const actionablePoolCount = candidateEvaluations.filter(cand => {
-    const isMicrocapOrPenny = cand.cmp < 20 || (cand.mcap > 0 && cand.mcap < 1000) || (cand.mcap > 0 && cand.mcap < minMcapFloor && cand.mps < 90 && !cand.isIpo) || cand.sizing?.tierLabel?.includes('Microcap');
-    if (isMicrocapOrPenny || cand.targetAmount <= 0 || (cand.sizing && cand.sizing.alloc <= 0)) return false;
+    if (isDisqualifiedMicrocapOrPenny(cand) || cand.targetAmount <= 0 || (cand.sizing && cand.sizing.alloc <= 0)) return false;
+    const isEliteCand = eliteTransitionActive && eliteTransitionRankMap.has(cand.symbol);
+    if (!cand.isOwned && ((availableNewSlots <= 0 && !isEliteCand) || isBlockedNewSymbolForPlanB(cand))) return false;
     if (cand.stance === 'PRE_EARNINGS' && !(isStrikeMode && cand.mps >= 80 && cand.sizing?.alloc > 0)) return false;
     const candSector = resolveEquitySector({ holdingSector: cand.sector, meta: cand, fundamentals: cand.fundamentals, name: cand.name, symbol: cand.symbol });
     const existingSectorVal = existingSectorValueMap?.[candSector] || 0;
@@ -1320,8 +1397,45 @@ export async function generateActionPlan({
 
   candidateEvaluations.forEach(cand => {
     // Disqualified microcaps (< ₹1,000 Cr hard floor, < ₹2,500 Cr unless MPS >= 90 or IPO) and penny stocks (CMP < ₹20) are strictly excluded from all Action Plan buckets (never queued or exported in CSV)
-    const isMicrocapOrPenny = cand.cmp < 20 || (cand.mcap > 0 && cand.mcap < 1000) || (cand.mcap > 0 && cand.mcap < minMcapFloor && cand.mps < 90 && !cand.isIpo) || cand.sizing?.tierLabel?.includes('Microcap');
-    if (isMicrocapOrPenny) {
+    if (isDisqualifiedMicrocapOrPenny(cand)) {
+      return;
+    }
+
+    const planBBlockReason = isBlockedNewSymbolForPlanB(cand);
+    if (planBBlockReason) {
+      queuedBuys.push({
+        ...cand,
+        executionStatus: cand.mcap >= 50000 ? 'QUEUED (MEGA CAP ≥₹50K CR)' : 'QUEUED (STALE STAGE-2 >40W)',
+        actionShares: 0,
+        actionValue: 0,
+        note: planBBlockReason
+      });
+      return;
+    }
+
+    const fundedNewSymbolsCount = immediateBuys.filter(b => !b.isOwned).length;
+    const eliteRank = !cand.isOwned ? (eliteTransitionRankMap.get(cand.symbol) || null) : null;
+    const isEliteTransitionCand = Boolean(eliteTransitionActive && eliteRank !== null && fundedNewSymbolsCount < maxNewEliteSlotsThisPlan && (activeCoreCount + fundedNewSymbolsCount) < eliteCeiling);
+
+    if (!cand.isOwned && (activeCoreCount + fundedNewSymbolsCount) >= maxCorePositions && !isEliteTransitionCand) {
+      newSymbolsQueuedCount++;
+      const statusLabel = activeCoreCount >= eliteCeiling
+        ? `QUEUED (ANTI-BLOAT CEILING ${activeCoreCount}/${eliteCeiling})`
+        : eliteRank !== null
+          ? `QUEUED (ELITE CAP ${maxNewEliteSlotsThisPlan}/PLAN)`
+          : `QUEUED (${activeCoreCount}/${maxCorePositions} CORE — NON-ELITE)`;
+      const reasonNote = activeCoreCount >= eliteCeiling
+        ? `Anti-Bloat Ceiling: Portfolio holds ${activeCoreCount}/${eliteCeiling} stocks (target ${maxCorePositions}). Freeze all new symbols until natural 40w-SMA exits create room.`
+        : eliteRank !== null
+          ? `Elite Transition Rank #${eliteRank}: Per-plan new elite cap (${maxNewEliteSlotsThisPlan}) reached for today. Next in line for upcoming cash deployment.`
+          : `Core Transition Cap (${activeCoreCount}/${maxCorePositions}): Only Rank ≤ ${eliteTransitionRankCap} fresh STRONG_BUY leaders (< ₹50k Cr, ≤ 40w Stage-2) bypass the cap with available cash. Natural 40w-SMA exits trim count toward ${maxCorePositions}.`;
+      queuedBuys.push({
+        ...cand,
+        executionStatus: statusLabel,
+        actionShares: 0,
+        actionValue: 0,
+        note: reasonNote
+      });
       return;
     }
 
@@ -1362,8 +1476,13 @@ export async function generateActionPlan({
       }
     }
 
-    const effectiveTargetAmount = cand.targetAmount;
-    const effectiveTargetShares = cand.targetShares;
+    // For Elite Transition buys while holding >= maxCorePositions, cap each new starter to 1/maxCorePositions (5% slot)
+    const rawCappedAmt = (isEliteTransitionCand && eliteTransitionSlotSizeINR > 0)
+      ? Math.min(cand.targetAmount, eliteTransitionSlotSizeINR)
+      : cand.targetAmount;
+    const effectiveTargetShares = (isEliteTransitionCand && cand.cmp > 0 && rawCappedAmt < cand.targetAmount)
+      ? Math.max(1, Math.floor(rawCappedAmt / cand.cmp))
+      : cand.targetShares;
     const effectiveAmount = round2(effectiveTargetShares * cand.cmp);
 
     const candSector = resolveEquitySector({ holdingSector: cand.sector, meta: cand, fundamentals: cand.fundamentals, name: cand.name, symbol: cand.symbol });
@@ -1420,21 +1539,27 @@ export async function generateActionPlan({
       sectorSpendMap[candSector] = round2(currentSectorSpend + fundedValue);
       sectorCountMap[candSector] = currentSectorCount + 1;
       const wasSplitCap = fundedShares < effectiveTargetShares && multiBuySplitActive && availableBudget > maxPerOrderBudget;
+      const eliteBadge = isEliteTransitionCand ? ` [Elite Transition #${eliteRank}/${eliteTransitionRankCap} · 1/${maxCorePositions} Slot]` : '';
       const partialNote = fundedShares < effectiveTargetShares
         ? (wasSplitCap
             ? ` [55% Multi-Buy Split: ₹${Math.round(fundedValue / 1000)}k of ₹${Math.round(effectiveAmount / 1000)}k across top leaders]`
             : ` [Scaled to available Strike budget ₹${Math.round(fundedValue / 1000)}k of ₹${Math.round(effectiveAmount / 1000)}k]`)
         : '';
+      const stopPctLbl = (((Number(cand.disasterStopPct) || 0.30) * 100)).toFixed(1);
       immediateBuys.push({
         ...cand,
-        executionStatus: 'FUNDED TODAY (IMMEDIATE EXECUTION)',
+        isEliteTransition: isEliteTransitionCand,
+        eliteRank,
+        executionStatus: isEliteTransitionCand
+          ? `FUNDED TODAY (ELITE #${eliteRank} TRANSITION)`
+          : 'FUNDED TODAY (IMMEDIATE EXECUTION)',
         actionShares: fundedShares,
         actionValue: fundedValue,
         note: (cand.isOwned
-          ? `Add ${fundedShares} shs (holding ${cand.heldQty} shs): ${cand.sizing.summary}. Cat. GTT ₹${cand.sl.toFixed(2)}.`
+          ? `Add ${fundedShares} shs (holding ${cand.heldQty} shs): ${cand.sizing.summary}. Disaster GTT ₹${cand.sl.toFixed(2)} (-${stopPctLbl}% · 1.5σ) · Primary exit: 2 Fri < 40w-SMA.`
           : cand.actionType?.includes('TRANCHE 1')
-            ? `Buy ${fundedShares} shs (50% Tranche 1${cand.extAbove30w ? ` · +${cand.extAbove30w}% vs 30w-SMA` : ''}; hold 50% for 50-EMA pullback or +4% breakout). Cat. GTT ₹${cand.sl.toFixed(2)} (-15% intra / ₹${cand.weeklySl?.toFixed(2) || (cand.cmp * 0.90).toFixed(2)} Fri -10%), Target ₹${cand.tgt > 0 ? cand.tgt.toFixed(2) : '—'}.`
-            : `Buy ${fundedShares} shs (${cand.sizing.tierLabel}). Cat. GTT ₹${cand.sl.toFixed(2)} (-15% intra / ₹${cand.weeklySl?.toFixed(2) || (cand.cmp * 0.90).toFixed(2)} Fri -10%), Target ₹${cand.tgt > 0 ? cand.tgt.toFixed(2) : '—'}.`) + partialNote
+            ? `Buy ${fundedShares} shs (50% Tranche 1${cand.extAbove30w ? ` · +${cand.extAbove30w}% vs 30w-SMA` : ''}; hold 50% for 50-EMA pullback or +4% breakout). Disaster GTT ₹${cand.sl.toFixed(2)} (-${stopPctLbl}% · 1.5σ) · Primary exit: 2 Fri < 40w-SMA, Target ₹${cand.tgt > 0 ? cand.tgt.toFixed(2) : '—'}.`
+            : `Buy ${fundedShares} shs (${cand.sizing.tierLabel}). Disaster GTT ₹${cand.sl.toFixed(2)} (-${stopPctLbl}% · 1.5σ) · Primary exit: 2 Fri < 40w-SMA, Target ₹${cand.tgt > 0 ? cand.tgt.toFixed(2) : '—'}.`) + eliteBadge + partialNote
       });
     } else {
       const withinDailySpend = dailySpend + effectiveAmount <= effectiveDeploymentCap;
@@ -1444,13 +1569,13 @@ export async function generateActionPlan({
         executionStatus: isBudgetCap
           ? (isStrikeMode ? 'QUEUED (OPPORTUNITY BUDGET REACHED)' : 'QUEUED (DAILY BANDWIDTH CAP - NEXT IN LINE)')
           : 'QUEUED FOR NEXT PERIODIC INFUSION',
-        actionShares: cand.targetShares,
-        actionValue: cand.targetAmount,
+        actionShares: effectiveTargetShares,
+        actionValue: effectiveAmount,
         note: isBudgetCap
           ? (isStrikeMode
               ? `Prime Setup Qualified (MPS ${cand.mps}): Dynamic Opportunity Strike budget limit reached (Allocated ₹${Math.round(dailySpend/1000)}k of ₹${Math.round(effectiveDeploymentCap/1000)}k dynamic budget). Next in line for immediate allocation.`
               : `Top-Tier Setup Qualified (MPS ${cand.mps}): Queued for next trading sessions to maintain disciplined daily staged execution (Max ${effectiveMaxDailyBuys} daily executions, ₹${Math.round(effectiveDeploymentCap/1000)}k daily deployment cap).`)
-          : `Queued: Next candidate for execution upon next periodic capital injection (Target: ₹${cand.targetAmount.toFixed(2)}).`
+          : `Queued: Next candidate for execution upon next periodic capital injection (Target: ₹${effectiveAmount.toFixed(2)}).`
       });
     }
   });
@@ -1465,6 +1590,7 @@ export async function generateActionPlan({
   const today = getTodayIST();
   const totalImmediateBuyValue = round2(immediateBuys.reduce((sum, b) => sum + b.actionValue, 0));
   const unallocatedCashBuffer = round2(Math.max(0, totalPurchasingPower - totalImmediateBuyValue));
+  const fundedEliteTransitionCount = immediateBuys.filter(b => b.isEliteTransition).length;
 
   const summary = {
     today,
@@ -1498,10 +1624,20 @@ export async function generateActionPlan({
     pruningSummary: {
       pruningCount: pruningSells.length,
       pruningProceeds: round2(pruningSells.reduce((sum, p) => sum + p.actionValue, 0)),
-      targetPortfolioSize: '15–18 Core Leaders'
+      targetPortfolioSize: `${maxCorePositions} Core Leaders`
     },
     strategyRoadmap: {
-      targetPortfolioCount: '15–18 Core Leaders',
+      targetPortfolioCount: `${maxCorePositions} Core Leaders`,
+      maxCorePositions,
+      newSymbolsFrozen: activeCoreCount >= maxCorePositions && maxNewEliteSlotsThisPlan <= 0,
+      eliteTransitionActive,
+      eliteTransitionRankCap,
+      eliteTransitionMaxNewPerPlan: maxNewEliteSlotsThisPlan,
+      eliteTransitionCeiling: eliteCeiling,
+      eliteTransitionFundedCount: fundedEliteTransitionCount,
+      eliteTransitionSlotSizeINR,
+      naturalExitOnly: true,
+      newSymbolsQueuedCount,
       targetPositionWeight: `7.0%–8.0% Starter · ${targetWeightPct.toFixed(0)}% Max Cap`,
       activeCoreCount: coreFocusHoldings.length,
       totalHeldCount: enrichedHoldings.length,
@@ -1509,8 +1645,8 @@ export async function generateActionPlan({
       pruningProceeds: round2(pruningSells.reduce((sum, p) => sum + p.actionValue, 0)),
       marketRegime,
       minMarketCapFloorCr: minMcapFloor,
-      hardStopLossPct: 15.0,
-      holdingHorizonMonths: '12–24+ Months (2-Wk < 30w-SMA · -7% Cat. GTT)'
+      hardStopLossPct: '1.5σ (15%–45%)',
+      holdingHorizonMonths: '12–24+ Months (2-Wk < 40w-SMA · 1.5σ Disaster GTT)'
     },
     marketOpportunity: {
       moi: marketOpportunity.moi,

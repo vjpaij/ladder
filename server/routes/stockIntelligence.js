@@ -604,7 +604,7 @@ async function reconcileActionPlanWithLiveHoldings(plan) {
       const avg = Number(h.avg_buy_price) || sl.avgBuyPrice || cmp;
       const targetSlPrice = Number(sl.targetSlPrice) || 0;
       const weeklyExitPrice = Number(sl.weeklyExitPrice) || 0;
-      const isCanonicalCatTier = sl.tier === 'INITIAL_15PCT' || sl.tier === 'SMA30_TREND_EXIT';
+      const isCanonicalCatTier = sl.tier === 'CATASTROPHE_VOL_SIGMA';
       const isBreached = isCanonicalCatTier
         ? (cmp > 0 && targetSlPrice > 0 && cmp <= targetSlPrice)
         : Boolean(sl.isBreached && cmp > 0 && targetSlPrice > 0 && cmp <= targetSlPrice);
