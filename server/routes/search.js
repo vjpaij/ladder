@@ -5,9 +5,9 @@ import { invalidateHoldingsResponseCache } from './holdings.js';
 import axios from 'axios';
 import db from '../db.js';
 import { supabase } from '../supabaseClient.js';
-import { refreshAllHoldingsPrices, refreshActiveHoldingsPrices, fetchNpsHistoricalNav, syncAllMissingNavs, clearProteanCache, fetchProteanNpsNavBatch, isProteanNavStale, formatCleanQuoteDate, isAnyMarketOpen } from '../services/priceEngine.js';
+import { refreshAllHoldingsPrices, refreshActiveHoldingsPrices, fetchFxRate, fetchNpsHistoricalNav, syncAllMissingNavs, clearProteanCache, fetchProteanNpsNavBatch, isProteanNavStale, formatCleanQuoteDate, isAnyMarketOpen } from '../services/priceEngine.js';
 import { loadHistoricalPricesAsync, getHistoricalPricesMap } from '../services/historicalPriceStore.js';
-import { runComprehensiveSelfHealing, syncRecentNpsEodValuations, healRecentHistoricalPrices, healLiabilityBalances } from '../services/selfHealingService.js';
+import { runComprehensiveSelfHealing, syncRecentNpsEodValuations, healRecentHistoricalPrices, healLiabilityBalances, healMissingHistoricalFxRates } from '../services/selfHealingService.js';
 import { getTodayIST, getLastTradingDay } from '../services/marketCalendar.js';
 import { invalidateBuyCache } from './buyAnalysis.js';
 import { invalidateStockIntelligenceCache } from './stockIntelligence.js';
@@ -291,9 +291,17 @@ router.post('/refresh-prices', authenticateToken, async (req, res) => {
           totalUpdated += (Number(deltaResult.pnlPulled) || 0) + (Number(deltaResult.txPulled) || 0) + (Number(deltaResult.holdingsUpdated) || 0) + (Number(deltaResult.liabilitiesUpdated) || 0);
         }
 
-        // 2. Refresh live market prices & NAVs into RAM (Rule 18: persistToDb=false; only forceAll when markets are open, otherwise fetch strictly stale/missing quotes)
+        // 1a. Backfill any missing daily USD/INR FX closes so the USD chart and valuations never stay stuck on old dates
+        try {
+          const fxHeal = await healMissingHistoricalFxRates().catch(() => ({ updated: 0 }));
+          totalUpdated += Number(fxHeal?.updated) || 0;
+          await fetchFxRate({ force: true }).catch(() => {});
+        } catch (_) {}
+
+        // 2. Refresh live market prices & NAVs into RAM (Rule 18: persist closing prices ONLY once off-market when stale)
         await loadHistoricalPricesAsync();
-        const result = await refreshActiveHoldingsPrices({ forceAll: isAnyMarketOpen(), marketSession: 'ALL', persistToDb: false });
+        const shouldPersistClosing = !isAnyMarketOpen();
+        const result = await refreshActiveHoldingsPrices({ forceAll: isAnyMarketOpen(), marketSession: 'ALL', persistToDb: shouldPersistClosing });
         totalUpdated += Number(result?.updatedCount) || 0;
 
         // 2a. Check & sync latest published NPS/MF NAVs on login (ensures same-day login reflects newly published Protean CRA NAVs immediately)
@@ -410,10 +418,26 @@ router.post('/refresh-prices', authenticateToken, async (req, res) => {
     if (!isLogin) {
       clearProteanCache();
     }
-    // 1. Fast refresh all active holdings (US, IN, MF, NPS) with top priority (~1-2s response)
-    const result = await refreshActiveHoldingsPrices({ forceAll: true, marketSession: 'ALL', persistToDb: false });
+    // 1. Backfill missing historical FX closes & force-refresh live USD/INR rate (so USD chart updates immediately on Sync!)
+    const fxHeal = await healMissingHistoricalFxRates().catch(e => {
+      console.warn('[RefreshPrices] FX history heal warning:', e.message);
+      return { updated: 0 };
+    });
+    await fetchFxRate({ force: true }).catch(() => {});
 
-    // 2. Authoritative NPS & Mutual Fund NAV sync: persist fresh NAVs to DB and update EOD logs on manual refresh
+    // 2. Fast refresh all active holdings (US, IN, MF, NPS) with top priority (~1-2s response);
+    // off-market sync persists newly settled closing quotes once so Supabase never stays days behind
+    const result = await refreshActiveHoldingsPrices({ forceAll: true, marketSession: 'ALL', persistToDb: !isAnyMarketOpen() });
+
+    // 2a. Heal missed historical daily candles if any active holding lags completed sessions
+    const holdingsNow = await db.select('holdings');
+    if (hasStaleActiveHistoricalPrices(holdingsNow, getHistoricalPricesMap())) {
+      await healRecentHistoricalPrices({ triggerEodSync: false }).catch(e => {
+        console.warn('[RefreshPrices] Historical candle heal warning:', e.message);
+      });
+    }
+
+    // 2b. Authoritative NPS & Mutual Fund NAV sync: persist fresh NAVs to DB and update EOD logs on manual refresh
     if (!isLogin) {
       const navSyncResult = await syncAllMissingNavs({ persistToDb: true }).catch(e => {
         console.warn('[RefreshPrices] NAV sync warning:', e.message);
@@ -426,17 +450,17 @@ router.post('/refresh-prices', authenticateToken, async (req, res) => {
       }
     }
 
-    // 2. For manual triggers or in the background, refresh inactive holdings only if explicitly requested
+    // 2c. For manual triggers or in the background, refresh inactive holdings only if explicitly requested
     if (!isLogin && req.body?.refreshInactive) {
       refreshAllHoldingsPrices({ persistToDb: false }).catch(err => console.warn('[RefreshAll Inactive Warning]:', err.message));
     }
 
-    // 3. Check for missed EOD trading sessions (e.g. user logged in after a couple of days away)
+    // 3. Check & synchronously catch up missed EOD trading sessions (e.g. user logged in after a couple of days away)
     let missedEodStatus = null;
     try {
-      missedEodStatus = await checkAndTriggerMissedEodRebuild({ waitForCompletion: false });
+      missedEodStatus = await checkAndTriggerMissedEodRebuild({ waitForCompletion: true });
       if (missedEodStatus?.needed) {
-        console.log(`[RefreshPrices] Missed EOD detected on login/refresh (Latest: ${missedEodStatus.latestLogDate}, Last trading: ${missedEodStatus.lastCompletedTradingDay}). Catch-up rebuild launched.`);
+        console.log(`[RefreshPrices] Missed EOD detected on manual sync (Latest: ${missedEodStatus.latestLogDate}, Last trading: ${missedEodStatus.lastCompletedTradingDay}, rebuilt=${missedEodStatus.rebuilt}).`);
       }
     } catch (eodErr) {
       console.warn('[RefreshPrices Missed EOD Check Warning]:', eodErr.message);
@@ -450,7 +474,7 @@ router.post('/refresh-prices', authenticateToken, async (req, res) => {
       runTime: new Date().toISOString(),
       status: 'SUCCESS',
       durationMs,
-      details: `Refreshed live quotes and NAVs across all asset classes (${result?.updatedCount || 'all'} holdings updated).${missedEodStatus?.needed ? ' Catch-up EOD rebuild launched.' : ''}`
+      details: `Refreshed live quotes, FX (${fxHeal?.updated || 0} dates), and NAVs (${result?.updatedCount || 0} holdings updated).${missedEodStatus?.rebuilt ? ' Missed EOD dates rebuilt.' : ''}`
     });
     // Capture precise NPS CRA publication status
     let npsStatus = null;

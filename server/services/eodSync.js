@@ -6,21 +6,30 @@ import db from '../db.js';
 import { supabase } from '../supabaseClient.js';
 import { supabaseAdmin } from '../supabaseAdminClient.js';
 import { computePortfolioValuation } from './portfolioCalculator.js';
-import { getHistoricalPricesMap } from './historicalPriceStore.js';
+import { getHistoricalPricesMap, detectHalfAdjustedDates } from './historicalPriceStore.js';
+import { recordDailyFxRatesBatch, getHistoricalFxRatesMap } from './fxRateStore.js';
 import { liveQuoteCache, resolveHoldingPrice, fetchFxRate } from './priceEngine.js';
 import { getLastTradingDay, isTradingDay, getYesterdayIST, getTodayIST } from './marketCalendar.js';
 import { invalidateAllPortfolioCaches } from './cacheCoordinator.js';
 
 /**
  * Fast in-process synchronous cascade of portfolio_eod_logs.json when any bank,
- * EPF, loan, or credit card transaction is added, updated, or removed for a past date.
- * Replays all transaction deltas day-by-day in < 15ms so /api/daily-pnl and all charts
- * update dynamically and instantly without waiting for a multi-second background script.
+ * EPF, loan, credit card, or market transaction is added, updated, or removed for a past date.
+ * Delegates recent ranges (<= 45 days) to rebuildRecentEodFromDate() so ALL 8 asset/liability
+ * categories (including in_stocks, us_stocks, mutual_funds, nps) stay 100% synchronized.
  */
 export async function fastCascadeEodLogs(txDate) {
   try {
     const todayStr = getTodayIST();
-    if (!txDate || String(txDate).slice(0, 10) >= todayStr) return;
+    const cleanTxDate = txDate ? String(txDate).slice(0, 10) : '';
+    if (!cleanTxDate || cleanTxDate >= todayStr) return;
+
+    const yesterdayStr = getYesterdayIST();
+    const gapDays = Math.round((Date.parse(`${yesterdayStr}T00:00:00Z`) - Date.parse(`${cleanTxDate}T00:00:00Z`)) / 86400000);
+    if (gapDays >= 0 && gapDays <= 45) {
+      await rebuildRecentEodFromDate({ fromDate: cleanTxDate, targetEndDate: yesterdayStr, maxDays: 46 });
+      return;
+    }
 
     const eodPath = path.join(process.cwd(), 'data', 'portfolio_eod_logs.json');
     if (!fs.existsSync(eodPath)) return;
@@ -35,9 +44,15 @@ export async function fastCascadeEodLogs(txDate) {
     const hMap = new Map((allHoldings || []).map(h => [h.id, h]));
     const lMap = new Map((allLiabilities || []).map(l => [l.id, l]));
 
-    // Group transactions by date
+    // Deduplicate transactions by id and group by date
+    const seenTxIds = new Set();
     const txsByDate = new Map();
     (allTxs || []).forEach(t => {
+      if (t?.id) {
+        const key = String(t.id);
+        if (seenTxIds.has(key)) return;
+        seenTxIds.add(key);
+      }
       const d = (t.date || '').slice(0, 10);
       if (d) {
         const arr = txsByDate.get(d) || [];
@@ -84,8 +99,8 @@ export async function fastCascadeEodLogs(txDate) {
     logs.forEach((l, idx) => logIndexMap.set(l.date, idx));
 
     let curDate = new Date(`${baseCutoff}T00:00:00Z`);
-    const yesterdayStr = logs[logs.length - 1].date < todayStr ? logs[logs.length - 1].date : new Date(Date.now() - 86400000).toISOString().slice(0, 10);
-    const endDate = new Date(`${yesterdayStr}T00:00:00Z`);
+    const endCapStr = logs[logs.length - 1].date < todayStr ? logs[logs.length - 1].date : yesterdayStr;
+    const endDate = new Date(`${endCapStr}T00:00:00Z`);
 
     const updatedLogs = [];
 
@@ -166,8 +181,8 @@ export async function fastCascadeEodLogs(txDate) {
         log.daily_pnl = dailyPnl;
         log.pnl_pct = pnlPct;
 
-        if (dStr >= txDate) {
-          updatedLogs.push(log);
+        if (dStr >= cleanTxDate) {
+          updatedLogs.push({ log, prev: idx > 0 ? logs[idx - 1] : null });
         }
       }
     }
@@ -176,21 +191,22 @@ export async function fastCascadeEodLogs(txDate) {
     const tmpEod = `${eodPath}.tmp.${process.pid}`;
     fs.writeFileSync(tmpEod, JSON.stringify(logs, null, 2), 'utf-8');
     fs.renameSync(tmpEod, eodPath);
-    console.log(`[EOD Fast-Sync] Synchronously updated portfolio_eod_logs.json from ${txDate} to ${yesterdayStr}.`);
+    console.log(`[EOD Fast-Sync] Synchronously updated portfolio_eod_logs.json from ${cleanTxDate} to ${endCapStr}.`);
 
-    // Async batch upsert modified rows to Supabase pnl_history without blocking response
+    // Await batch upsert modified rows to Supabase pnl_history
     if (updatedLogs.length > 0) {
       const rowsToUpsert = updatedLogs
-        .map((l, idx) => mapLocalLogToDbPnlRow(l, idx > 0 ? updatedLogs[idx - 1] : null))
+        .map(({ log, prev }) => mapLocalLogToDbPnlRow(log, prev))
         .filter(isValidEodDbRow);
 
       if (rowsToUpsert.length > 0) {
-        (supabaseAdmin || supabase).from('pnl_history').upsert(rowsToUpsert, { onConflict: 'log_date' })
-          .then(({ error }) => {
-            if (error) console.warn('[EOD Fast-Sync Supabase Warning]:', error.message);
-            else console.log(`[EOD Fast-Sync] Upserted ${rowsToUpsert.length} rows to pnl_history.`);
-          })
-          .catch(err => console.warn('[EOD Fast-Sync Supabase Warning]:', err.message));
+        try {
+          const { error } = await (supabaseAdmin || supabase).from('pnl_history').upsert(rowsToUpsert, { onConflict: 'log_date' });
+          if (error) console.warn('[EOD Fast-Sync Supabase Warning]:', error.message);
+          else console.log(`[EOD Fast-Sync] Upserted ${rowsToUpsert.length} rows to pnl_history.`);
+        } catch (err) {
+          console.warn('[EOD Fast-Sync Supabase Warning]:', err.message);
+        }
       }
     }
 
@@ -205,6 +221,17 @@ export async function fastCascadeEodLogs(txDate) {
  */
 let _eodRebuildTimer = null;
 let _earliestTxDate = null;
+
+export async function syncEodAfterPastDateTx(txDate) {
+  const todayStr = getTodayIST();
+  const d = txDate ? String(txDate).slice(0, 10) : '';
+  if (!d || d >= todayStr) return;
+  try {
+    await fastCascadeEodLogs(d);
+  } catch (e) {
+    console.warn('[EOD Sync-After-Tx Warning]:', e.message);
+  }
+}
 
 export function triggerEodRebuildIfPastDate(txDate) {
   const todayStr = getTodayIST();
@@ -480,6 +507,7 @@ export async function reconcileRecentCloudDelta({ force = false, maxAgeMs = 6000
     let txPulled = 0;
     let holdingsUpdated = 0;
     let liabilitiesUpdated = 0;
+    let thisEarliestPulledTxDate = null;
 
     try {
       const todayStr = getTodayIST();
@@ -600,17 +628,36 @@ export async function reconcileRecentCloudDelta({ force = false, maxAgeMs = 6000
                   }
                 } catch (_) {}
               }
+              // Track earliest pulled past transaction date so EOD logs catch up backdated cloud trades immediately
+              const earliestPulledPastDate = toPush
+                .map(t => String(t?.date || '').slice(0, 10))
+                .filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d) && d < todayStr)
+                .sort()[0];
+              if (earliestPulledPastDate) {
+                thisEarliestPulledTxDate = earliestPulledPastDate;
+              }
             }
           }
         }
       }
 
-      // 3. Pull any holdings & liabilities updated more recently in Supabase than local cache
+      // 3. Pull any holdings & liabilities updated more recently in Supabase than local cache.
+      // Use the oldest active holding updated_at (not global max) so updating one holding
+      // (e.g. SAGILITY) never masks 5-day-stale quotes on all other holdings.
       const cacheHoldings = await db.select('holdings').catch(() => []);
       if (Array.isArray(cacheHoldings) && cacheHoldings.length > 0) {
+        const activeUpds = cacheHoldings
+          .filter(h => (Number(h.quantity) > 0 || h.category_id === 'bank' || h.category_id === 'epf') && h?.updated_at)
+          .map(h => h.updated_at)
+          .sort();
         const maxHUpdated = cacheHoldings.reduce((m, h) => (h?.updated_at && h.updated_at > m ? h.updated_at : m), '');
+        const lastCompletedDay = getLastTradingDay(yesterdayStr, 'NSE');
+        const hasStaleActiveHolding = activeUpds.length === 0 || activeUpds[0].slice(0, 10) < lastCompletedDay;
         let supaHoldingsDelta = [];
-        if (maxHUpdated) {
+        if (hasStaleActiveHolding && activeUpds.length > 0) {
+          const { data } = await client.from('holdings').select('*').gte('updated_at', activeUpds[0]);
+          supaHoldingsDelta = data || [];
+        } else if (maxHUpdated) {
           const { data } = await client.from('holdings').select('*').gt('updated_at', maxHUpdated);
           supaHoldingsDelta = data || [];
         }
@@ -618,6 +665,9 @@ export async function reconcileRecentCloudDelta({ force = false, maxAgeMs = 6000
         const previousById = new Map();
         for (const row of supaHoldingsDelta) {
           const existing = byId.get(String(row.id));
+          if (existing && existing.updated_at && row.updated_at && row.updated_at <= existing.updated_at) {
+            continue;
+          }
           if (existing && !previousById.has(String(row.id))) {
             previousById.set(String(row.id), { quantity: existing.quantity });
           }
@@ -676,6 +726,13 @@ export async function reconcileRecentCloudDelta({ force = false, maxAgeMs = 6000
         db.saveCacheSnapshotToDisk();
         invalidateAllPortfolioCaches({ includeTransactions: false, includeBuyAnalysis: false, includeStockIntelligence: false, includeBenchmark: false });
         console.log(`[Cloud Delta Sync] Pulled pnl=${pnlPulled}, tx=${txPulled}, holdings=${holdingsUpdated}, liabilities=${liabilitiesUpdated}.`);
+        if (thisEarliestPulledTxDate) {
+          const yesterdayStr = getYesterdayIST();
+          const gapDays = Math.round((Date.parse(`${yesterdayStr}T00:00:00Z`) - Date.parse(`${thisEarliestPulledTxDate}T00:00:00Z`)) / 86400000);
+          if (gapDays >= 0 && gapDays <= 45) {
+            await rebuildRecentEodFromDate({ fromDate: thisEarliestPulledTxDate, targetEndDate: yesterdayStr, maxDays: 46 }).catch(() => {});
+          }
+        }
       }
 
       _lastDeltaReconcileTs = Date.now();
@@ -697,39 +754,52 @@ export async function reconcileRecentCloudDelta({ force = false, maxAgeMs = 6000
   return _deltaReconcilePromise;
 }
 
-async function fetchYahoo1MoCloses(ticker) {
+async function fetchYahoo1MoCloses(ticker, tz = 'UTC') {
   const map = {};
+  const splitDates = new Set();
   try {
-    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1d&range=1mo`;
-    const res = await axios.get(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 4500 });
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1d&range=2mo&events=splits`;
+    const res = await axios.get(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 5000 });
     const result = res.data?.chart?.result?.[0];
     if (result?.timestamp) {
       const timestamps = result.timestamp;
       const quote = result.indicators?.quote?.[0] || {};
       const adjclose = result.indicators?.adjclose?.[0]?.adjclose || quote.close || [];
+      const splits = result.events?.splits || {};
+      Object.values(splits).forEach(s => {
+        if (s?.date) {
+          splitDates.add(new Date(s.date * 1000).toLocaleDateString('en-CA', { timeZone: tz }));
+        }
+      });
       let lastValid = 0;
       timestamps.forEach((t, idx) => {
-        const dStr = new Date(t * 1000).toISOString().split('T')[0];
+        const dStr = new Date(t * 1000).toLocaleDateString('en-CA', { timeZone: tz });
         let val = quote.close?.[idx] ?? adjclose?.[idx];
         if (val !== null && val !== undefined && !isNaN(val) && val > 0) {
           lastValid = Number(Number(val).toFixed(4));
         }
         if (lastValid > 0) {
-          map[dStr] = Number(lastValid.toFixed(2));
+          map[dStr] = Number(lastValid.toFixed(4));
         }
       });
+      if (result.meta?.regularMarketPrice > 0 && result.meta?.regularMarketTime) {
+        const metaDate = new Date(result.meta.regularMarketTime * 1000).toLocaleDateString('en-CA', { timeZone: tz });
+        if (!map[metaDate]) {
+          map[metaDate] = Number(Number(result.meta.regularMarketPrice).toFixed(4));
+        }
+      }
     }
   } catch (_) {}
-  return map;
+  return { map, splitDates };
 }
 
 async function fetchMfapiRecentNavs(amfiCode, minDate) {
   const map = {};
   try {
-    const res = await axios.get(`https://api.mfapi.in/mf/${encodeURIComponent(amfiCode)}`, { timeout: 4500 });
+    const res = await axios.get(`https://api.mfapi.in/mf/${encodeURIComponent(amfiCode)}`, { timeout: 5000 });
     const entries = res.data?.data;
     if (Array.isArray(entries)) {
-      for (const row of entries.slice(0, 35)) {
+      for (const row of entries.slice(0, 60)) {
         const parts = String(row.date || '').split('-');
         if (parts.length !== 3) continue;
         const iso = `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
@@ -749,24 +819,48 @@ async function fetchMfapiRecentNavs(amfiCode, minDate) {
  * eliminating multi-day Calendar flatlines when CI/CD cron or local workstation was offline.
  */
 export async function synthesizeRecentMissedEodLogs(opts = {}) {
-  if (_synthInFlightPromise) return _synthInFlightPromise;
-  _synthInFlightPromise = _runSynthesizeRecentMissedEodLogs(opts).finally(() => {
+  return rebuildRecentEodFromDate({ ...opts, overwriteExisting: false });
+}
+
+/**
+ * Market-aware in-process EOD rebuilder for past-dated mutations OR missed multi-day gaps.
+ * Replays ALL 8 categories (in_stocks, us_stocks, mutual_funds, nps, bank, epf, loans, credit_cards)
+ * from `fromDate` (inclusive) through `targetEndDate` (default yesterday IST), safely honoring
+ * half-adjusted corporate-action guards and deduplicating transactions by id.
+ */
+export async function rebuildRecentEodFromDate(opts = {}) {
+  if (_synthInFlightPromise) {
+    await _synthInFlightPromise;
+  }
+  _synthInFlightPromise = _runRebuildRecentEodFromDate(opts).finally(() => {
     _synthInFlightPromise = null;
   });
   return _synthInFlightPromise;
 }
 
-async function _runSynthesizeRecentMissedEodLogs({ targetEndDate = getYesterdayIST(), maxDays = 21 } = {}) {
+async function _runRebuildRecentEodFromDate({ fromDate = null, targetEndDate = getYesterdayIST(), maxDays = 46, overwriteExisting = true } = {}) {
   const todayStr = getTodayIST();
   const cappedEndDate = targetEndDate >= todayStr ? getYesterdayIST() : targetEndDate;
   if (!cappedEndDate || cappedEndDate < '2000-01-01') return { synthesized: 0 };
 
-  const [holdings, allTxs, allLiabilities, cachedPnl] = await Promise.all([
+  const [holdings, allTxsRaw, allLiabilities, cachedPnl] = await Promise.all([
     db.select('holdings'),
     db.select('transactions'),
     db.select('liabilities'),
     db.select('pnl_history').catch(() => [])
   ]);
+
+  // Deduplicate transactions by id
+  const seenTxIds = new Set();
+  const allTxs = [];
+  for (const t of (allTxsRaw || [])) {
+    if (t?.id) {
+      const k = String(t.id);
+      if (seenTxIds.has(k)) continue;
+      seenTxIds.add(k);
+    }
+    allTxs.push(t);
+  }
 
   let diskLogs = [];
   let hasDiskFile = false;
@@ -786,18 +880,28 @@ async function _runSynthesizeRecentMissedEodLogs({ targetEndDate = getYesterdayI
   }
 
   const sortedExisting = [...combinedLogsMap.values()].sort((a, b) => a.date.localeCompare(b.date));
-  const latestLog = sortedExisting[sortedExisting.length - 1];
-  if (!latestLog || latestLog.date >= cappedEndDate) {
-    return { synthesized: 0, latestLogDate: latestLog?.date || null };
+  if (sortedExisting.length === 0) return { synthesized: 0, latestLogDate: null };
+
+  // Anchor row: the day strictly BEFORE `fromDate` when rebuilding from a past date,
+  // or the latest existing row when filling forward gaps only.
+  let anchorLog = null;
+  if (overwriteExisting && fromDate) {
+    const cleanFrom = String(fromDate).slice(0, 10);
+    anchorLog = sortedExisting.filter(l => l.date < cleanFrom).at(-1) || null;
+  } else {
+    anchorLog = sortedExisting[sortedExisting.length - 1];
+  }
+  if (!anchorLog || anchorLog.date >= cappedEndDate) {
+    return { synthesized: 0, latestLogDate: sortedExisting[sortedExisting.length - 1]?.date || null };
   }
 
-  const gapDays = Math.round((Date.parse(`${cappedEndDate}T00:00:00Z`) - Date.parse(`${latestLog.date}T00:00:00Z`)) / 86400000);
+  const gapDays = Math.round((Date.parse(`${cappedEndDate}T00:00:00Z`) - Date.parse(`${anchorLog.date}T00:00:00Z`)) / 86400000);
   if (gapDays <= 0 || gapDays > maxDays) {
-    return { synthesized: 0, latestLogDate: latestLog.date, gapDays };
+    return { synthesized: 0, latestLogDate: anchorLog.date, gapDays };
   }
 
-  // Sort transactions chronologically and replay quantities up to latestLog.date
-  const sortedTxs = [...(allTxs || [])].sort((a, b) => {
+  // Sort transactions chronologically and replay quantities up to anchorLog.date
+  const sortedTxs = [...allTxs].sort((a, b) => {
     const dDiff = (a.date || '').localeCompare(b.date || '');
     return dDiff !== 0 ? dDiff : (a.created_at || '').localeCompare(b.created_at || '');
   });
@@ -805,25 +909,25 @@ async function _runSynthesizeRecentMissedEodLogs({ targetEndDate = getYesterdayI
   const holdingQty = {};
   (holdings || []).forEach(h => { holdingQty[h.id] = 0; });
   for (const tx of sortedTxs) {
-    if (!tx.date || tx.date > latestLog.date) continue;
+    if (!tx.date || tx.date > anchorLog.date) continue;
     const qty = Number(tx.quantity) || 0;
     const type = (tx.type || 'BUY').toUpperCase();
-    if (['BUY', 'INVESTMENT', 'INVESTMENT (SIP)', 'BONUS', 'SPLIT'].includes(type)) {
+    if (['BUY', 'INVESTMENT', 'INVESTMENT (SIP)', 'BONUS', 'SPLIT', 'DEMERGER', 'MERGER', 'SWAP', 'RIGHTS', 'ALLOTMENT'].includes(type)) {
       holdingQty[tx.holding_id] = (holdingQty[tx.holding_id] || 0) + qty;
-    } else if (['SELL', 'WITHDRAWAL'].includes(type)) {
+    } else if (['SELL', 'REDEEM', 'REDEMPTION', 'WITHDRAWAL'].includes(type)) {
       holdingQty[tx.holding_id] = Math.max(0, (holdingQty[tx.holding_id] || 0) - qty);
     }
   }
 
   const txsByDate = new Map();
   for (const t of sortedTxs) {
-    if (!t.date || t.date <= latestLog.date || t.date > cappedEndDate) continue;
+    if (!t.date || t.date <= anchorLog.date || t.date > cappedEndDate) continue;
     const arr = txsByDate.get(t.date) || [];
     arr.push(t);
     txsByDate.set(t.date, arr);
   }
 
-  // Identify only holdings active during [latestLog.date, cappedEndDate]
+  // Identify only holdings active during [anchorLog.date, cappedEndDate]
   const activeOrTransactedIds = new Set();
   for (const h of (holdings || [])) {
     if ((holdingQty[h.id] || 0) > 0.005 || Number(h.quantity) > 0.005) activeOrTransactedIds.add(h.id);
@@ -837,33 +941,53 @@ async function _runSynthesizeRecentMissedEodLogs({ targetEndDate = getYesterdayI
   const recentPrices = {};
   for (const h of activeHoldings) {
     const clean = String(h.symbol || '').replace(/\.(NS|BO)$/i, '');
-    const cachedSeries = historyMap[h.symbol] || historyMap[clean] || historyMap[`${clean}.NS`] || {};
+    const cachedSeries = historyMap[h.symbol] || historyMap[clean] || historyMap[`${clean}.NS`] || historyMap[`${clean}.BO`] || {};
     recentPrices[h.symbol] = {};
     for (const [d, p] of Object.entries(cachedSeries)) {
-      if (d >= latestLog.date && p > 0) recentPrices[h.symbol][d] = p;
+      if (d >= anchorLog.date && p > 0) recentPrices[h.symbol][d] = p;
     }
   }
 
-  // Fetch recent FX + Equity + MF + scoped NPS prices in parallel batches (~1.5-2.5s total)
-  const fxSeries = await fetchYahoo1MoCloses('INR=X');
-  const fallbackFx = (await fetchFxRate().catch(() => 0)) || 85.0;
+  // Fetch recent FX (persisting missing weekday closes atomically)
+  const fxFetch = await fetchYahoo1MoCloses('INR=X', 'UTC');
+  const fxSeries = fxFetch.map || {};
+  if (Object.keys(fxSeries).length > 0) {
+    const maxFxDay = getLastTradingDay(cappedEndDate, 'NYSE');
+    const safeFxBatch = {};
+    for (const [d, r] of Object.entries(fxSeries)) {
+      if (d <= maxFxDay && r > 50) safeFxBatch[d] = r;
+    }
+    recordDailyFxRatesBatch(safeFxBatch);
+  }
+  const persistedFxMap = getHistoricalFxRatesMap() || {};
+  const mergedFxSeries = { ...persistedFxMap, ...fxSeries };
+  const fallbackFx = (await fetchFxRate().catch(() => 0)) || Object.values(mergedFxSeries).at(-1) || 1.0;
 
   const equityHoldings = activeHoldings.filter(h => h.category_id === 'in_stocks' || h.category_id === 'us_stocks');
   const CONCURRENCY = 12;
   for (let i = 0; i < equityHoldings.length; i += CONCURRENCY) {
     const batch = equityHoldings.slice(i, i + CONCURRENCY);
     await Promise.all(batch.map(async (h) => {
+      const clean = String(h.symbol || '').replace(/\.(NS|BO)$/i, '');
+      const storedSeries = historyMap[h.symbol] || historyMap[clean] || historyMap[`${clean}.NS`] || historyMap[`${clean}.BO`] || {};
       if (h.category_id === 'us_stocks') {
-        const map = await fetchYahoo1MoCloses(h.symbol);
-        if (Object.keys(map).length > 0) recentPrices[h.symbol] = { ...(recentPrices[h.symbol] || {}), ...map };
+        const { map, splitDates } = await fetchYahoo1MoCloses(h.symbol, 'America/New_York');
+        const blocked = detectHalfAdjustedDates(map, storedSeries, splitDates);
+        for (const [dStr, p] of Object.entries(map)) {
+          if (blocked.has(dStr)) continue;
+          if (p > 0) recentPrices[h.symbol][dStr] = Number(p.toFixed(2));
+        }
         return;
       }
-      const clean = String(h.symbol || '').replace(/\.(NS|BO)$/i, '');
       const isSwan = clean === 'SWANENERGY';
-      const [nseMap, bseMap] = await Promise.all([
-        isSwan ? Promise.resolve({}) : fetchYahoo1MoCloses(`${clean}.NS`),
-        fetchYahoo1MoCloses(isSwan ? '503310.BO' : `${clean}.BO`)
+      const [nseRes, bseRes] = await Promise.all([
+        isSwan ? Promise.resolve({ map: {}, splitDates: new Set() }) : fetchYahoo1MoCloses(`${clean}.NS`, 'Asia/Kolkata'),
+        fetchYahoo1MoCloses(isSwan ? '503310.BO' : `${clean}.BO`, 'Asia/Kolkata')
       ]);
+      const nseMap = nseRes.map || {};
+      const bseMap = bseRes.map || {};
+      const splitDates = new Set([...(nseRes.splitDates || []), ...(bseRes.splitDates || [])]);
+      const rawCombined = {};
       const combinedDates = new Set([...Object.keys(nseMap), ...Object.keys(bseMap)]);
       for (const dStr of combinedDates) {
         const pN = nseMap[dStr] || 0;
@@ -874,7 +998,15 @@ async function _runSynthesizeRecentMissedEodLogs({ targetEndDate = getYesterdayI
         } else {
           chosen = pN > 0 ? pN : pB;
         }
-        if (chosen > 0) recentPrices[h.symbol][dStr] = chosen;
+        if (chosen > 0) rawCombined[dStr] = Number(chosen.toFixed(2));
+      }
+      const blocked = detectHalfAdjustedDates(rawCombined, storedSeries, splitDates);
+      if (blocked.size > 0) {
+        console.warn(`[EOD Rebuild] Guarded ${h.symbol} against partial upstream back-adjustment (${blocked.size} date(s)).`);
+      }
+      for (const [dStr, p] of Object.entries(rawCombined)) {
+        if (blocked.has(dStr)) continue;
+        recentPrices[h.symbol][dStr] = p;
       }
     }));
   }
@@ -885,7 +1017,7 @@ async function _runSynthesizeRecentMissedEodLogs({ targetEndDate = getYesterdayI
     await Promise.all(batch.map(async (h) => {
       const amfiMatch = String(h.symbol).match(/(\d{5,7})/);
       if (!amfiMatch) return;
-      const map = await fetchMfapiRecentNavs(amfiMatch[1], latestLog.date);
+      const map = await fetchMfapiRecentNavs(amfiMatch[1], anchorLog.date);
       if (Object.keys(map).length > 0) recentPrices[h.symbol] = { ...(recentPrices[h.symbol] || {}), ...map };
     }));
   }
@@ -899,7 +1031,7 @@ async function _runSynthesizeRecentMissedEodLogs({ targetEndDate = getYesterdayI
         .from('nps_daily_navs')
         .select('scheme_code, nav_date, nav')
         .in('scheme_code', heldNpsCodes)
-        .gte('nav_date', latestLog.date);
+        .gte('nav_date', anchorLog.date);
       for (const row of (npsRows || [])) {
         recentPrices[row.scheme_code] = recentPrices[row.scheme_code] || {};
         if (Number(row.nav) > 0) recentPrices[row.scheme_code][row.nav_date] = Number(row.nav);
@@ -910,19 +1042,19 @@ async function _runSynthesizeRecentMissedEodLogs({ targetEndDate = getYesterdayI
   const hMap = Object.fromEntries((holdings || []).map(h => [h.id, h]));
   const lMap = Object.fromEntries((allLiabilities || []).map(l => [l.id, l]));
 
-  let curHdfc = Number(latestLog.hdfc || 0);
-  let curIndusind = Number(latestLog.indusind || 0);
-  let curIdfc = Number(latestLog.idfc || 0);
-  let curRbl = Number(latestLog.rbl || 0);
-  let curSbi = Number(latestLog.sbi || 0);
-  let curFederal = Number(latestLog.federal || 0);
-  let curEpf = Number(latestLog.epf || 0);
-  let curLoan = Number(latestLog.loan || 0);
-  let curCredits = Number(latestLog.credits || 0);
+  let curHdfc = Number(anchorLog.hdfc || 0);
+  let curIndusind = Number(anchorLog.indusind || 0);
+  let curIdfc = Number(anchorLog.idfc || 0);
+  let curRbl = Number(anchorLog.rbl || 0);
+  let curSbi = Number(anchorLog.sbi || 0);
+  let curFederal = Number(anchorLog.federal || 0);
+  let curEpf = Number(anchorLog.epf || 0);
+  let curLoan = Number(anchorLog.loan || 0);
+  let curCredits = Number(anchorLog.credits || 0);
 
-  let prevLog = { ...latestLog };
+  let prevLog = { ...anchorLog };
   const createdLogs = [];
-  let curDate = new Date(`${latestLog.date}T00:00:00Z`);
+  let curDate = new Date(`${anchorLog.date}T00:00:00Z`);
   const endD = new Date(`${cappedEndDate}T00:00:00Z`);
 
   while (true) {
@@ -934,8 +1066,8 @@ async function _runSynthesizeRecentMissedEodLogs({ targetEndDate = getYesterdayI
     const isNyseOpen = isTradingDay(dateStr, 'NYSE');
     const isMarketClosed = !isNseOpen && !isNyseOpen;
 
-    const fxDates = Object.keys(fxSeries).filter(k => k <= dateStr && fxSeries[k] > 0).sort();
-    const fx = fxSeries[dateStr] || (fxDates.length > 0 ? fxSeries[fxDates[fxDates.length - 1]] : fallbackFx);
+    const fxDates = Object.keys(mergedFxSeries).filter(k => k <= dateStr && mergedFxSeries[k] > 0).sort();
+    const fx = mergedFxSeries[dateStr] || (fxDates.length > 0 ? mergedFxSeries[fxDates[fxDates.length - 1]] : fallbackFx);
 
     const dayTxs = txsByDate.get(dateStr) || [];
     for (const t of dayTxs) {
@@ -943,8 +1075,8 @@ async function _runSynthesizeRecentMissedEodLogs({ targetEndDate = getYesterdayI
       const type = (t.type || '').toUpperCase();
       const isPositive = ['OPENING_BALANCE', 'DEPOSIT', 'CREDIT', 'CONTRIBUTION', 'INTEREST', 'BUY'].includes(type);
       const isNegative = ['WITHDRAWAL', 'DEBIT', 'SELL'].includes(type);
-      const isDebtIncr = ['OPENING_BALANCE', 'BORROW', 'DISBURSEMENT', 'CHARGE', 'EXPENSE', 'TAKE'].includes(type);
-      const isDebtDecr = ['EMI_PAYMENT', 'PREPAYMENT', 'PAYMENT', 'REPAYMENT', 'PAY'].includes(type);
+      const isDebtIncr = ['OPENING_BALANCE', 'BORROW', 'DISBURSEMENT', 'CHARGE', 'EXPENSE', 'TAKE', 'BUY', 'DEBIT'].includes(type);
+      const isDebtDecr = ['EMI_PAYMENT', 'PREPAYMENT', 'PAYMENT', 'REPAYMENT', 'PAY', 'SELL', 'CREDIT'].includes(type);
 
       const h = hMap[t.holding_id];
       if (h) {
@@ -960,9 +1092,9 @@ async function _runSynthesizeRecentMissedEodLogs({ targetEndDate = getYesterdayI
           else if (sym.includes('FEDERAL')) { if (isPositive) curFederal += amt; else if (isNegative) curFederal -= amt; }
         } else if (['in_stocks', 'us_stocks', 'mutual_funds', 'nps'].includes(h.category_id)) {
           const qty = Number(t.quantity) || 0;
-          if (['BUY', 'INVESTMENT', 'INVESTMENT (SIP)', 'BONUS', 'SPLIT'].includes(type)) {
+          if (['BUY', 'INVESTMENT', 'INVESTMENT (SIP)', 'BONUS', 'SPLIT', 'DEMERGER', 'MERGER', 'SWAP', 'RIGHTS', 'ALLOTMENT'].includes(type)) {
             holdingQty[t.holding_id] = (holdingQty[t.holding_id] || 0) + qty;
-          } else if (['SELL', 'WITHDRAWAL'].includes(type)) {
+          } else if (['SELL', 'REDEEM', 'REDEMPTION', 'WITHDRAWAL'].includes(type)) {
             holdingQty[t.holding_id] = Math.max(0, (holdingQty[t.holding_id] || 0) - qty);
           }
         }
@@ -1051,7 +1183,7 @@ async function _runSynthesizeRecentMissedEodLogs({ targetEndDate = getYesterdayI
     prevLog = newLog;
   }
 
-  if (createdLogs.length === 0) return { synthesized: 0, latestLogDate: latestLog.date };
+  if (createdLogs.length === 0) return { synthesized: 0, latestLogDate: anchorLog.date };
 
   // Persist into RAM dbCache, local portfolio_eod_logs.json (if present), and Supabase pnl_history
   const dbRowsToUpsert = createdLogs
@@ -1059,8 +1191,8 @@ async function _runSynthesizeRecentMissedEodLogs({ targetEndDate = getYesterdayI
     .filter(isValidEodDbRow);
 
   if (dbRowsToUpsert.length === 0) {
-    console.warn('[EOD Synthesize] Aborted persisting synthesized rows due to sanity invariant failure.');
-    return { synthesized: 0, latestLogDate: latestLog.date };
+    console.warn('[EOD Rebuild] Aborted persisting rows due to sanity invariant failure.');
+    return { synthesized: 0, latestLogDate: anchorLog.date };
   }
 
   if (Array.isArray(cachedPnl)) {
@@ -1087,14 +1219,14 @@ async function _runSynthesizeRecentMissedEodLogs({ targetEndDate = getYesterdayI
     const client = supabaseAdmin || supabase;
     if (client) {
       const { error } = await client.from('pnl_history').upsert(dbRowsToUpsert, { onConflict: 'log_date' });
-      if (error) console.warn('[EOD Synthesize] Supabase pnl_history upsert warning:', error.message);
+      if (error) console.warn('[EOD Rebuild] Supabase pnl_history upsert warning:', error.message);
     }
   } catch (err) {
-    console.warn('[EOD Synthesize] Supabase upsert warning:', err.message);
+    console.warn('[EOD Rebuild] Supabase upsert warning:', err.message);
   }
 
   invalidateAllPortfolioCaches({ includeTransactions: false, includeBuyAnalysis: false, includeStockIntelligence: false });
-  console.log(`[EOD Synthesize] Backfilled ${createdLogs.length} missing day(s) in-process (${createdLogs[0].log.date}..${createdLogs[createdLogs.length - 1].log.date}).`);
+  console.log(`[EOD Rebuild] Synchronized ${createdLogs.length} day(s) in-process (${createdLogs[0].log.date}..${createdLogs[createdLogs.length - 1].log.date}).`);
 
   return {
     synthesized: createdLogs.length,

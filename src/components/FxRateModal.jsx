@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import axios from 'axios';
 import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
@@ -39,7 +40,7 @@ function formatDateDDMMYYYY(dateStr) {
 }
 
 export default function FxRateModal({ isOpen, onClose }) {
-  const { formatMoney } = useThemeAuth();
+  const { setFxRate } = useThemeAuth();
 
   const [fxRangeFilter, setFxRangeFilter] = useState(() => computeRangeDates('ALL'));
   const [data, setData] = useState(null);
@@ -51,36 +52,43 @@ export default function FxRateModal({ isOpen, onClose }) {
   const [sortField, setSortField] = useState('date');
   const [sortDir, setSortDir] = useState('desc');
 
+  const fetchHistory = useCallback(async (forceRefresh = false) => {
+    setLoading(true);
+    setError(null);
+    try {
+      let url = `/api/fx-history?timeframe=ALL`;
+      if (fxRangeFilter.type === 'ALL') {
+        url = `/api/fx-history?timeframe=ALL`;
+      } else if (fxRangeFilter.startDate && fxRangeFilter.endDate) {
+        url = `/api/fx-history?timeframe=CUSTOM&startDate=${fxRangeFilter.startDate}&endDate=${fxRangeFilter.endDate}`;
+      } else if (fxRangeFilter.rangeKey) {
+        url = `/api/fx-history?timeframe=${fxRangeFilter.rangeKey}`;
+      }
+      if (forceRefresh) url += '&refresh=true';
+      const res = await axios.get(url);
+      const json = res.data;
+      setData(json);
+      if (json?.currentRate > 0 && setFxRate) {
+        setFxRate(Number(json.currentRate));
+      }
+    } catch (err) {
+      setError(err.response?.data?.error || err.message || 'Failed to load forex history');
+    } finally {
+      setLoading(false);
+    }
+  }, [fxRangeFilter, setFxRate]);
+
   useEffect(() => {
     if (!isOpen) return;
+    fetchHistory(false);
+  }, [isOpen, fetchHistory]);
 
-    let isMounted = true;
-    const fetchHistory = async () => {
-      setLoading(true);
-      setError(null);
-      try {
-        let url = `/api/fx-history?timeframe=ALL`;
-        if (fxRangeFilter.type === 'ALL') {
-          url = `/api/fx-history?timeframe=ALL`;
-        } else if (fxRangeFilter.startDate && fxRangeFilter.endDate) {
-          url = `/api/fx-history?timeframe=CUSTOM&startDate=${fxRangeFilter.startDate}&endDate=${fxRangeFilter.endDate}`;
-        } else if (fxRangeFilter.rangeKey) {
-          url = `/api/fx-history?timeframe=${fxRangeFilter.rangeKey}`;
-        }
-        const res = await fetch(url);
-        if (!res.ok) throw new Error('Failed to load forex history');
-        const json = await res.json();
-        if (isMounted) setData(json);
-      } catch (err) {
-        if (isMounted) setError(err.message);
-      } finally {
-        if (isMounted) setLoading(false);
-      }
-    };
-
-    fetchHistory();
-    return () => { isMounted = false; };
-  }, [isOpen, fxRangeFilter]);
+  useEffect(() => {
+    if (!isOpen) return;
+    const onDataUpdated = () => fetchHistory(false);
+    window.addEventListener('ladder-data-updated', onDataUpdated);
+    return () => window.removeEventListener('ladder-data-updated', onDataUpdated);
+  }, [isOpen, fetchHistory]);
 
   // Handle ESC key to close
   useEffect(() => {
@@ -204,12 +212,23 @@ export default function FxRateModal({ isOpen, onClose }) {
                 </div>
               </div>
 
-              <button
-                onClick={onClose}
-                className="p-2 rounded-xl opacity-70 hover:opacity-100 hover:bg-slate-500/10 transition-colors cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => fetchHistory(true)}
+                  title="Refresh USD/INR history"
+                  className="p-2 rounded-xl opacity-75 hover:opacity-100 hover:bg-slate-500/10 transition-colors cursor-pointer disabled:opacity-40"
+                >
+                  <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-emerald-500' : ''}`} />
+                </button>
+                <button
+                  onClick={onClose}
+                  className="p-2 rounded-xl opacity-70 hover:opacity-100 hover:bg-slate-500/10 transition-colors cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
             {/* Top KPI Metrics Cards */}

@@ -51,17 +51,42 @@ export function loadPersistedRates() {
   }
 }
 
+function writeJsonAtomic(filePath, data) {
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
+  fs.renameSync(tmpPath, filePath);
+}
+
 /**
- * Persist current in-memory rates to disk.
+ * Persist current in-memory rates to disk atomically.
  */
 function persistRates() {
   try {
-    const dir = path.dirname(PERSIST_FILE);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(PERSIST_FILE, JSON.stringify(rateStore, null, 2), 'utf-8');
+    writeJsonAtomic(PERSIST_FILE, rateStore);
+    if (fs.existsSync(PERSIST_FILE)) {
+      persistedMtimeMs = fs.statSync(PERSIST_FILE).mtimeMs;
+    }
   } catch (e) {
     console.warn('[FX Persistent Store] Failed to persist rates:', e.message);
   }
+}
+
+let persistedMtimeMs = 0;
+
+function refreshPersistedRatesIfChanged() {
+  try {
+    if (!fs.existsSync(PERSIST_FILE)) return;
+    const stat = fs.statSync(PERSIST_FILE);
+    if (stat.mtimeMs !== persistedMtimeMs) {
+      const parsed = JSON.parse(fs.readFileSync(PERSIST_FILE, 'utf-8'));
+      if (parsed && typeof parsed === 'object') {
+        rateStore = parsed;
+        persistedMtimeMs = stat.mtimeMs;
+      }
+    }
+  } catch (_) {}
 }
 
 /**
@@ -90,6 +115,7 @@ export function storeRate(pair, rate, source = 'live') {
  * @returns {number|null} The persisted rate or null if never fetched
  */
 export function getPersistedRate(pair) {
+  refreshPersistedRatesIfChanged();
   const entry = rateStore[pair];
   if (entry && typeof entry.rate === 'number' && entry.rate > 0) {
     return entry.rate;
@@ -104,11 +130,13 @@ export function getPersistedRate(pair) {
  * @returns {Object|null} { rate, updatedAt, source, ageMs } or null
  */
 export function getPersistedRateInfo(pair) {
+  refreshPersistedRatesIfChanged();
   const entry = rateStore[pair];
   if (!entry) return null;
+  const updatedMs = new Date(entry.updatedAt).getTime();
   return {
     ...entry,
-    ageMs: Date.now() - new Date(entry.updatedAt).getTime()
+    ageMs: Number.isFinite(updatedMs) ? (Date.now() - updatedMs) : Infinity
   };
 }
 
@@ -185,22 +213,38 @@ export function getBestFxRate(liveRate = null) {
 // -----------------------------------------------------------------------------
 const HISTORICAL_FX_FILE = path.join(__dirname, '../../data/historical_fx_rates.json');
 let historicalFxCache = {};
+let historicalFxMtimeMs = 0;
 
 export function loadHistoricalFxRates() {
   try {
     if (fs.existsSync(HISTORICAL_FX_FILE)) {
+      const stat = fs.statSync(HISTORICAL_FX_FILE);
       historicalFxCache = JSON.parse(fs.readFileSync(HISTORICAL_FX_FILE, 'utf-8'));
+      historicalFxMtimeMs = stat.mtimeMs;
     }
   } catch (e) {
     console.warn('[FX Store] Failed to load historical FX rates:', e.message);
   }
 }
 
+function refreshHistoricalFxIfChanged() {
+  try {
+    if (!fs.existsSync(HISTORICAL_FX_FILE)) return;
+    const stat = fs.statSync(HISTORICAL_FX_FILE);
+    if (stat.mtimeMs !== historicalFxMtimeMs) {
+      historicalFxCache = JSON.parse(fs.readFileSync(HISTORICAL_FX_FILE, 'utf-8'));
+      historicalFxMtimeMs = stat.mtimeMs;
+    }
+  } catch (_) {}
+}
+
 export function getHistoricalFxRatesMap() {
+  refreshHistoricalFxIfChanged();
   return historicalFxCache;
 }
 
 export function getHistoricalFxRate(dateStr) {
+  refreshHistoricalFxIfChanged();
   if (!dateStr) {
     const persisted = getPersistedRate('USD_INR');
     if (persisted) return persisted;
@@ -218,22 +262,60 @@ export function getHistoricalFxRate(dateStr) {
   return getPersistedRate('USD_INR') || null;
 }
 
+function persistHistoricalFxFile() {
+  try {
+    const sorted = {};
+    for (const k of Object.keys(historicalFxCache).sort()) {
+      sorted[k] = historicalFxCache[k];
+    }
+    historicalFxCache = sorted;
+    writeJsonAtomic(HISTORICAL_FX_FILE, historicalFxCache);
+    if (fs.existsSync(HISTORICAL_FX_FILE)) {
+      historicalFxMtimeMs = fs.statSync(HISTORICAL_FX_FILE).mtimeMs;
+    }
+  } catch (e) {
+    console.warn('[FX Store] Failed to save historical FX file:', e.message);
+  }
+}
+
 export function recordDailyFxRate(dateStr, rate) {
-  if (!dateStr || typeof rate !== 'number' || rate <= 0 || !isFinite(rate)) return;
+  if (!dateStr || typeof rate !== 'number' || rate <= 0 || !isFinite(rate)) return false;
+  refreshHistoricalFxIfChanged();
   const cleanDate = dateStr.includes('T') ? dateStr.split('T')[0] : dateStr;
   const parts = cleanDate.split('-').map(Number);
   if (parts.length === 3 && parts.every(Number.isFinite)) {
     const dow = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2])).getUTCDay();
-    if (dow === 0 || dow === 6) return;
+    if (dow === 0 || dow === 6) return false;
   }
-  historicalFxCache[cleanDate] = Number(rate.toFixed(2));
-  try {
-    const dir = path.dirname(HISTORICAL_FX_FILE);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(HISTORICAL_FX_FILE, JSON.stringify(historicalFxCache, null, 2), 'utf-8');
-  } catch (e) {
-    console.warn('[FX Store] Failed to save historical FX file:', e.message);
+  const rounded = Number(rate.toFixed(4));
+  if (historicalFxCache[cleanDate] === rounded) return false;
+  historicalFxCache[cleanDate] = rounded;
+  persistHistoricalFxFile();
+  return true;
+}
+
+export function recordDailyFxRatesBatch(entries = {}) {
+  refreshHistoricalFxIfChanged();
+  let updated = 0;
+  for (const [dateStr, rawRate] of Object.entries(entries || {})) {
+    const rate = Number(rawRate);
+    if (!dateStr || !Number.isFinite(rate) || rate <= 0) continue;
+    const cleanDate = dateStr.includes('T') ? dateStr.split('T')[0] : dateStr;
+    const parts = cleanDate.split('-').map(Number);
+    if (parts.length === 3 && parts.every(Number.isFinite)) {
+      const dow = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2])).getUTCDay();
+      if (dow === 0 || dow === 6) continue;
+    }
+    const rounded = Number(rate.toFixed(4));
+    if (historicalFxCache[cleanDate] !== rounded) {
+      historicalFxCache[cleanDate] = rounded;
+      updated++;
+    }
   }
+  if (updated > 0) {
+    persistHistoricalFxFile();
+  }
+  return updated;
 }
 
 // Load on module import

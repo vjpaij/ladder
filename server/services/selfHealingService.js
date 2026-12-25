@@ -4,17 +4,18 @@ import { fork } from 'child_process';
 import axios from 'axios';
 import db, { updateCacheRow } from '../db.js';
 import { supabase } from '../supabaseClient.js';
-import { getHistoricalFxRate, getHistoricalFxRatesMap, recordDailyFxRate, getPersistedRate } from './fxRateStore.js';
+import { getHistoricalFxRate, getHistoricalFxRatesMap, recordDailyFxRate, recordDailyFxRatesBatch, storeRate, getPersistedRate } from './fxRateStore.js';
 import { recalculateHoldingState } from './recalculator.js';
 import { triggerEodRebuildIfPastDate } from './eodSync.js';
 import { invalidateAllPortfolioCaches } from './cacheCoordinator.js';
 import { isValidEodDbRow, mapLocalLogToDbPnlRow, sanitizeEodLogRow } from './eodSync.js';
-import { getHistoricalPricesMap, saveHistoricalPricesToFile } from './historicalPriceStore.js';
+import { getHistoricalPricesMap, saveHistoricalPricesToFile, detectHalfAdjustedDates } from './historicalPriceStore.js';
 import { 
   fetchStockQuote, 
   fetchMutualFundNav, 
   fetchNpsNavFallback, 
   syncAllMissingNavs,
+  liveQuoteCache,
   isTradingDay,
   getTodayIST
 } from './priceEngine.js';
@@ -34,24 +35,35 @@ import { syncIndexHistory } from '../../scripts/sync_index_history.mjs';
  */
 
 export async function healMissingHistoricalFxRates() {
-  const healedCount = { updated: 0 };
+  const healedCount = { updated: 0, latestDate: null, latestRate: null };
   try {
     const fxMap = getHistoricalFxRatesMap();
-    const existingDates = new Set(Object.keys(fxMap));
-    const today = new Date().toISOString().split('T')[0];
+    const today = getTodayIST();
+    const lastFxTradingDay = getLastTradingDay(today, 'NYSE');
+    const maxStoreDate = isTradingDay(today, 'NYSE') ? today : lastFxTradingDay;
 
-    // Check if recent 14 trading days have any gaps
-    const url = `https://query1.finance.yahoo.com/v8/finance/chart/INR=X?interval=1d&range=1mo`;
-    const res = await axios.get(url, {
-      timeout: 8000,
-      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
-    });
+    const tickers = ['INR=X', 'USDINR=X'];
+    let result = null;
+    for (const ticker of tickers) {
+      try {
+        const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1d&range=1mo`;
+        const res = await axios.get(url, {
+          timeout: 8000,
+          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+        });
+        const candidate = res.data?.chart?.result?.[0];
+        if (candidate?.timestamp?.length && candidate?.indicators?.quote?.[0]) {
+          result = candidate;
+          break;
+        }
+      } catch (_) {}
+    }
 
-    const result = res.data?.chart?.result?.[0];
     if (result && result.timestamp && result.indicators?.quote?.[0]) {
       const timestamps = result.timestamp;
       const quote = result.indicators.quote[0];
       const adjclose = result.indicators?.adjclose?.[0]?.adjclose || [];
+      const toBatch = {};
 
       timestamps.forEach((t, i) => {
         const utcDate = new Date(t * 1000);
@@ -59,18 +71,35 @@ export async function healMissingHistoricalFxRates() {
         const dStr = utcDate.toISOString().split('T')[0];
         const val = quote.close[i] !== null && quote.close[i] !== undefined ? quote.close[i] : adjclose[i];
 
-        // Store official FX closes strictly for completed Mon–Fri weekday bars <= today
-        if (dow !== 0 && dow !== 6 && dStr <= today && val !== null && val !== undefined && !isNaN(val) && val > 50) {
-          if (!existingDates.has(dStr)) {
-            recordDailyFxRate(dStr, Number(Number(val).toFixed(2)));
-            healedCount.updated++;
-            existingDates.add(dStr);
+        // Store official FX closes strictly for completed Mon-Fri weekday bars <= maxStoreDate
+        if (dow !== 0 && dow !== 6 && dStr <= maxStoreDate && val !== null && val !== undefined && !isNaN(val) && val > 50) {
+          const rounded = Number(Number(val).toFixed(4));
+          // Backfill missing dates and refresh the latest session close if drifted
+          if (fxMap[dStr] === undefined || (dStr === maxStoreDate && Math.abs(Number(fxMap[dStr]) - rounded) > 0.005)) {
+            toBatch[dStr] = rounded;
+          }
+          if (!healedCount.latestDate || dStr >= healedCount.latestDate) {
+            healedCount.latestDate = dStr;
+            healedCount.latestRate = rounded;
           }
         }
       });
+
+      const batchUpdated = recordDailyFxRatesBatch(toBatch);
+      healedCount.updated = batchUpdated;
+
+      // Keep persistent live rate and in-memory quote aligned with the latest settled FX close
+      if (healedCount.latestRate && healedCount.latestRate > 50) {
+        storeRate('USD_INR', healedCount.latestRate, 'yahoo-finance');
+        liveQuoteCache.set('USDINR', {
+          price: healedCount.latestRate,
+          updated: new Date().toISOString(),
+          quoteDate: healedCount.latestDate
+        });
+      }
     }
     if (healedCount.updated > 0) {
-      console.log(`[Self-Healing] Backfilled ${healedCount.updated} missing historical FX dates.`);
+      console.log(`[Self-Healing] Backfilled ${healedCount.updated} missing/updated historical FX dates (latest: ${healedCount.latestDate} = ${healedCount.latestRate}).`);
     }
   } catch (err) {
     console.warn('[Self-Healing] Historical FX sync warning:', err.message);
@@ -481,11 +510,18 @@ export async function healRecentHistoricalPrices(options = {}) {
 
     const parseYahooChartPrices = (res, tz) => {
       const map = {};
+      const splitDates = new Set();
       const r = res?.data?.chart?.result?.[0];
-      if (!r) return map;
+      if (!r) return { map, splitDates };
       const timestamps = r.timestamp || [];
       const quote = r.indicators?.quote?.[0];
       const adjclose = r.indicators?.adjclose?.[0]?.adjclose;
+      const splits = r.events?.splits || {};
+      Object.values(splits).forEach(s => {
+        if (s?.date) {
+          splitDates.add(new Date(s.date * 1000).toLocaleDateString('en-CA', { timeZone: tz }));
+        }
+      });
       timestamps.forEach((t, i) => {
         const d = new Date(t * 1000).toLocaleDateString('en-CA', { timeZone: tz });
         const val = quote?.close?.[i] !== null && quote?.close?.[i] !== undefined ? quote.close[i] : adjclose?.[i];
@@ -498,7 +534,7 @@ export async function healRecentHistoricalPrices(options = {}) {
           map[metaDate] = Number(Number(r.meta.regularMarketPrice).toFixed(2));
         }
       }
-      return map;
+      return { map, splitDates };
     };
 
     const runInBatches = async (items, batchSize, worker) => {
@@ -507,26 +543,46 @@ export async function healRecentHistoricalPrices(options = {}) {
       }
     };
 
-    // 1. Audit Indian Equities against verified candle closes (concurrent batches of 10)
+    // 1. Audit Indian Equities against verified NSE/BSE MAX candle closes (concurrent batches of 10)
+    // Parity mandate: matches priceEngine.refreshHoldingsPrices() and eodSync.rebuildRecentEodFromDate()
+    // so Summary, Holdings, and Calendar never diverge by NSE-vs-BSE close spreads on holidays/weekends.
     await runInBatches(allInSymbols, 10, async (sym) => {
-      let officialMap = {};
-      try {
-        const url = `https://query1.finance.yahoo.com/v8/finance/chart/${sym}.NS?interval=1d&range=1mo`;
-        const res = await axios.get(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 4000 });
-        officialMap = parseYahooChartPrices(res, 'Asia/Kolkata');
-      } catch (_) {}
-
-      if (Object.keys(officialMap).length === 0) {
-        try {
-          const url = `https://query1.finance.yahoo.com/v8/finance/chart/${sym}.BO?interval=1d&range=1mo`;
-          const res = await axios.get(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 4000 });
-          officialMap = parseYahooChartPrices(res, 'Asia/Kolkata');
-        } catch (_) {}
+      const isSwan = sym === 'SWANENERGY';
+      const [nseRes, bseRes] = await Promise.all([
+        isSwan
+          ? Promise.resolve({ map: {}, splitDates: new Set() })
+          : axios.get(`https://query1.finance.yahoo.com/v8/finance/chart/${sym}.NS?interval=1d&range=1mo&events=splits`, { headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 4000 })
+              .then(r => parseYahooChartPrices(r, 'Asia/Kolkata'))
+              .catch(() => ({ map: {}, splitDates: new Set() })),
+        axios.get(`https://query1.finance.yahoo.com/v8/finance/chart/${isSwan ? '503310.BO' : `${sym}.BO`}?interval=1d&range=1mo&events=splits`, { headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 4000 })
+          .then(r => parseYahooChartPrices(r, 'Asia/Kolkata'))
+          .catch(() => ({ map: {}, splitDates: new Set() }))
+      ]);
+      const nseMap = nseRes.map || {};
+      const bseMap = bseRes.map || {};
+      const splitDates = new Set([...(nseRes.splitDates || []), ...(bseRes.splitDates || [])]);
+      const officialMap = {};
+      const allDates = new Set([...Object.keys(nseMap), ...Object.keys(bseMap)]);
+      for (const d of allDates) {
+        const pN = nseMap[d] || 0;
+        const pB = bseMap[d] || 0;
+        let chosen = 0;
+        if (pN > 0 && pB > 0) {
+          chosen = (Math.abs(pN - pB) / Math.min(pN, pB) <= 0.15) ? Math.max(pN, pB) : pN;
+        } else {
+          chosen = pN > 0 ? pN : pB;
+        }
+        if (chosen > 0) officialMap[d] = Number(chosen.toFixed(2));
       }
 
       const storedSeries = hp[sym] || hp[`${sym}.NS`] || hp[`${sym}.BO`] || {};
+      const blockedDates = detectHalfAdjustedDates(officialMap, storedSeries, splitDates);
+      if (blockedDates.size > 0) {
+        console.warn(`[Self-Healing] Guarded ${sym} against partial upstream corporate-action back-adjustment (${blockedDates.size} date(s): ${[...blockedDates].slice(0, 5).join(', ')}).`);
+      }
 
       for (const date of nseTradingDays) {
+        if (blockedDates.has(date)) continue;
         const official = officialMap[date];
         const stored = storedSeries[date];
         if (official && official > 0) {
@@ -546,14 +602,21 @@ export async function healRecentHistoricalPrices(options = {}) {
     // 2. Audit US Equities against verified candle closes (concurrent batches of 10)
     await runInBatches(allUsSymbols, 10, async (sym) => {
       let officialMap = {};
+      let splitDates = new Set();
       try {
-        const url = `https://query1.finance.yahoo.com/v8/finance/chart/${sym}?interval=1d&range=1mo`;
+        const url = `https://query1.finance.yahoo.com/v8/finance/chart/${sym}?interval=1d&range=1mo&events=splits`;
         const res = await axios.get(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 4000 });
-        officialMap = parseYahooChartPrices(res, 'America/New_York');
+        ({ map: officialMap, splitDates } = parseYahooChartPrices(res, 'America/New_York'));
       } catch (_) {}
 
       const storedSeries = hp[sym] || {};
+      const blockedDates = detectHalfAdjustedDates(officialMap, storedSeries, splitDates);
+      if (blockedDates.size > 0) {
+        console.warn(`[Self-Healing] Guarded ${sym} against partial upstream corporate-action back-adjustment (${blockedDates.size} date(s)).`);
+      }
+
       for (const date of nyseTradingDays) {
+        if (blockedDates.has(date)) continue;
         const official = officialMap[date];
         const stored = storedSeries[date];
         if (official && official > 0) {
@@ -608,7 +671,7 @@ export async function healRecentHistoricalPrices(options = {}) {
     });
 
     if (dirty) {
-      saveHistoricalPricesToFile();
+      await saveHistoricalPricesToFile({ debounce: false });
       result.updatedDates = [...affectedDates].sort();
       result.updatedSymbols = [...affectedSymbols];
       console.log(`[Self-Healing] Reconciled and saved ${result.updated} price points across ${result.updatedSymbols.length} assets and ${result.updatedDates.length} trading days.`);

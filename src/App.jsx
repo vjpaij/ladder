@@ -264,7 +264,7 @@ function AuthenticatedApp() {
         // Poll until background login sync finishes (delta pull + live prices + EOD catch-up)
         let updatedCount = 0;
         let missedEodRebuilt = false;
-        for (let attempt = 0; attempt < 24; attempt++) {
+        for (let attempt = 0; attempt < 40; attempt++) {
           await new Promise(resolve => setTimeout(resolve, 1200));
           try {
             const st = await axios.get('/api/refresh-prices/status');
@@ -275,9 +275,9 @@ function AuthenticatedApp() {
             break;
           }
         }
-        // Always refresh dashboard once background login sync settles so any boot delta / quote update is visible immediately
+        // Always refresh dashboard (and Calendar/Trend/FX listeners when changes occurred) once login sync settles
         if (updatedCount > 0 || missedEodRebuilt || trigger === 'LOGIN') {
-          await fetchDashboardData(true, false);
+          await fetchDashboardData(true, updatedCount > 0 || missedEodRebuilt);
         }
       } else {
         await fetchDashboardData(true, true);

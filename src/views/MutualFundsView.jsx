@@ -46,11 +46,13 @@ export default function MutualFundsView({ summary, holdings, onDeleteHolding, on
     return holdings.filter(h => h.category_id === 'mutual_funds');
   }, [holdings]);
 
+  const expectedLastTradingDay = summary?.marketStatus?.mutual_funds?.lastTradingDay || null;
+
   const upToDateCount = useMemo(() => {
     return rawMfs
       .filter(h => (Number(h.quantity) || 0) > 0)
-      .filter(h => getQuoteBadgeStatus(h.quote_date).isUpToDate).length;
-  }, [rawMfs]);
+      .filter(h => getQuoteBadgeStatus(h.quote_date, expectedLastTradingDay).isUpToDate).length;
+  }, [rawMfs, expectedLastTradingDay]);
 
   // Filter by status tab
   const statusFiltered = useMemo(() => {
@@ -466,7 +468,7 @@ export default function MutualFundsView({ summary, holdings, onDeleteHolding, on
                             <div className="flex items-center gap-2 mt-0.5 flex-wrap">
                               <span className="text-[10px] text-slate-500 font-mono">AMFI #{h.symbol}</span>
                                 {h.quote_date && (() => {
-                                  const status = getQuoteBadgeStatus(h.quote_date);
+                                  const status = getQuoteBadgeStatus(h.quote_date, expectedLastTradingDay);
                                   return (
                                     <span className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded text-[8.5px] font-bold ${
                                       status.isUpToDate

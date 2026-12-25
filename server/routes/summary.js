@@ -538,13 +538,20 @@ export async function computeSummaryPayload(options = {}) {
     let resolvedDebt = Number((valuation.debt || (resolvedLoan + resolvedCredits)).toFixed(2));
 
     // When Indian market is closed/inactive and no Indian trades occurred today,
-    // carry forward yesterday's finalized close to prevent phantom price drift.
+    // carry forward yesterday's finalized close ONLY when yesterdayLog actually matches
+    // the live canonical holdings (never overwrite post-sale/post-edit canonical values with
+    // a stale pre-mutation EOD snapshot when backdated transactions were entered today).
+    const hasBackdatedTxEnteredToday = txs.some(t =>
+      t.date && t.date < todayStr && t.created_at && String(t.created_at).slice(0, 10) === todayStr
+    );
     const hasInTxToday = todayTxs.some(t => {
       const h = holdingById.get(String(t.holding_id));
       return h && (h.category_id === 'in_stocks' || h.category_id === 'indian_stocks');
     });
     const isInTrading = Boolean((inStocksStatus.status === 'MARKET_OPEN' || inStocksStatus.status === 'POST_MARKET' || isIndianMarketOpen()) && inStocksStatus.isTradingDay);
-    if (!isInTrading && !hasInTxToday && yesterdayLog && yesterdayLog.indian_stocks !== undefined) {
+    const liveInRef = resolvedInStocks;
+    const isYesterdayInStale = Boolean(yesterdayLog && yesterdayLog.indian_stocks !== undefined && Math.abs(liveInRef - Number(yesterdayLog.indian_stocks)) > 1.0 && hasBackdatedTxEnteredToday);
+    if (!isInTrading && !hasInTxToday && !isYesterdayInStale && yesterdayLog && yesterdayLog.indian_stocks !== undefined) {
       resolvedInStocks = yesterdayLog.indian_stocks;
     }
 
@@ -554,14 +561,27 @@ export async function computeSummaryPayload(options = {}) {
       return h && h.category_id === 'us_stocks';
     });
     const isUsTrading = Boolean((usStocksStatus.status === 'MARKET_OPEN' || usStocksStatus.status === 'POST_MARKET' || isUsMarketOpen()) && usStocksStatus.isTradingDay);
-    if (!isUsTrading && !hasUsTxToday && yesterdayLog && yesterdayLog.us_stocks !== undefined) {
+    const isYesterdayUsStale = Boolean(yesterdayLog && yesterdayLog.us_stocks !== undefined && Math.abs(resolvedUsStocks - Number(yesterdayLog.us_stocks)) > 1.0 && hasBackdatedTxEnteredToday);
+    if (!isUsTrading && !hasUsTxToday && !isYesterdayUsStale && yesterdayLog && yesterdayLog.us_stocks !== undefined) {
       resolvedUsStocks = yesterdayLog.us_stocks;
     }
 
     // Mutual funds, NPS, Bank savings, and EPF reflect live canonical holdings/ledger balances on active days.
-    // On non-trading days with zero portfolio activity, all categories strictly carry forward yesterday's close below.
+    // On non-trading days with zero portfolio activity, all categories strictly carry forward yesterday's close
+    // UNLESS backdated mutations entered today caused yesterdayLog to fall out of sync with live holdings/ledger.
     const anyMarketTrading = Boolean(isInTrading || isUsTrading);
     const hasAnyTxToday = todayTxs.length > 0;
+    const isYesterdayPortfolioStale = Boolean(
+      yesterdayLog && hasBackdatedTxEnteredToday && (
+        Math.abs(Number((formattedCatCurrent['in_stocks'] ?? valuation.indian_stocks ?? 0).toFixed(2)) - Number(yesterdayLog.indian_stocks || 0)) > 1.0 ||
+        Math.abs(Number((formattedCatCurrent['us_stocks'] ?? valuation.us_stocks ?? 0).toFixed(2)) - Number(yesterdayLog.us_stocks || 0)) > 1.0 ||
+        Math.abs(Number((formattedCatCurrent['mutual_funds'] ?? valuation.mutual_funds ?? 0).toFixed(2)) - Number(yesterdayLog.mutual_funds || 0)) > 1.0 ||
+        Math.abs(Number((formattedCatCurrent['nps'] ?? valuation.nps ?? 0).toFixed(2)) - Number(yesterdayLog.nps || 0)) > 1.0 ||
+        Math.abs(Number((formattedCatCurrent['bank'] ?? valuation.savings ?? 0).toFixed(2)) - Number(yesterdayLog.savings || 0)) > 0.05 ||
+        Math.abs(Number((formattedCatCurrent['epf'] ?? valuation.epf ?? 0).toFixed(2)) - Number(yesterdayLog.epf || 0)) > 0.05 ||
+        Math.abs(Number((valuation.debt || 0).toFixed(2)) - Number(yesterdayDebt || 0)) > 0.05
+      )
+    );
 
     resolvedDebt = Number((resolvedLoan + resolvedCredits).toFixed(2));
 
@@ -572,7 +592,7 @@ export async function computeSummaryPayload(options = {}) {
     let dayPnlPct = yesterdayWealth > 0 ? Number(((dayPnlINR / yesterdayWealth) * 100).toFixed(2)) : 0;
 
     if (!anyMarketTrading && !hasAnyTxToday) {
-      if (yesterdayWealth > 0 && yesterdayAssets > 0) {
+      if (!isYesterdayPortfolioStale && yesterdayWealth > 0 && yesterdayAssets > 0) {
         finalNetWorthINR = yesterdayWealth;
         finalTotalAssetsINR = yesterdayAssets;
         if (yesterdayDebt !== null) resolvedDebt = yesterdayDebt;
@@ -634,7 +654,9 @@ export async function computeSummaryPayload(options = {}) {
       fxRate,
       marketStatus: {
         in_stocks: inStocksStatus,
-        us_stocks: usStocksStatus
+        us_stocks: usStocksStatus,
+        mutual_funds: getAssetSessionStatus('mutual_funds', todayStr),
+        nps: getAssetSessionStatus('nps', todayStr)
       },
       assetAllocation,
       categoryMetrics

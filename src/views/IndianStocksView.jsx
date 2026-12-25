@@ -38,11 +38,13 @@ export default function IndianStocksView({ summary, holdings, onDeleteHolding, o
     return holdings.filter(h => h.category_id === 'in_stocks');
   }, [holdings]);
 
+  const expectedLastTradingDay = summary?.marketStatus?.in_stocks?.lastTradingDay || null;
+
   const upToDateCount = useMemo(() => {
     return rawIndianStocks
       .filter(h => (Number(h.quantity) || 0) > 0)
-      .filter(h => getQuoteBadgeStatus(h.quote_date).isUpToDate).length;
-  }, [rawIndianStocks]);
+      .filter(h => getQuoteBadgeStatus(h.quote_date, expectedLastTradingDay).isUpToDate).length;
+  }, [rawIndianStocks, expectedLastTradingDay]);
 
   const statusFiltered = useMemo(() => {
     return rawIndianStocks.filter(h => {
@@ -491,7 +493,7 @@ export default function IndianStocksView({ summary, holdings, onDeleteHolding, o
                               <div className="flex items-center gap-2 mt-0.5 flex-wrap">
                                 <span className="text-[10.5px] text-slate-400 font-mono font-bold">{h.symbol}</span>
                                 {h.quote_date && (() => {
-                                  const status = getQuoteBadgeStatus(h.quote_date);
+                                  const status = getQuoteBadgeStatus(h.quote_date, expectedLastTradingDay);
                                   return (
                                     <span className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded text-[8.5px] font-bold ${
                                       status.isUpToDate

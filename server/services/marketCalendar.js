@@ -670,6 +670,17 @@ export function getAssetSessionStatus(categoryId, dateISO = getTodayIST()) {
   const isToday = (dateISO === getTodayIST());
   const now = new Date();
   const nyDate = NY_DATE_FORMATTER.format(now);
+  const marketKey = getMarketForCategory(categoryId);
+
+  const computeExpectedLastTradingDay = (status, refDateISO) => {
+    if (!marketKey) return refDateISO;
+    if (status === 'PRE_MARKET' || status === 'NON_TRADING_DAY') {
+      const prev = new Date(`${refDateISO}T12:00:00Z`);
+      if (status === 'PRE_MARKET') prev.setUTCDate(prev.getUTCDate() - 1);
+      return getLastTradingDay(prev.toISOString().slice(0, 10), marketKey === 'NYSE' ? 'NYSE' : 'NSE');
+    }
+    return getLastTradingDay(refDateISO, marketKey === 'NYSE' ? 'NYSE' : 'NSE');
+  };
 
   // 1. For US stocks, resolve session status relative to New York calendar & trading hours
   // After Indian midnight (e.g. 00:00 to 01:30 AM IST), New York is still in the afternoon of previous date (nyDate).
@@ -677,12 +688,12 @@ export function getAssetSessionStatus(categoryId, dateISO = getTodayIST()) {
     const isUsMarketDate = (dateISO === nyDate);
     const tradingDay = isAssetTradingDay(dateISO, 'us_stocks');
     if (!tradingDay) {
-      return { isTradingDay: false, isOpenNow: false, sessionType: 'NONE', status: 'NON_TRADING_DAY' };
+      return { isTradingDay: false, isOpenNow: false, sessionType: 'NONE', status: 'NON_TRADING_DAY', lastTradingDay: computeExpectedLastTradingDay('NON_TRADING_DAY', nyDate < dateISO ? nyDate : dateISO) };
     }
 
     // If checking a date in the future relative to New York (e.g. India is Oct 9 morning, but NY is still on Oct 8):
     if (dateISO > nyDate) {
-      return { isTradingDay: true, isOpenNow: false, sessionType: 'REGULAR', status: 'PRE_MARKET' };
+      return { isTradingDay: true, isOpenNow: false, sessionType: 'REGULAR', status: 'PRE_MARKET', lastTradingDay: computeExpectedLastTradingDay('PRE_MARKET', dateISO) };
     }
 
     // If dateISO matches active New York date (e.g. Oct 8 when NY is on Oct 8):
@@ -690,16 +701,16 @@ export function getAssetSessionStatus(categoryId, dateISO = getTodayIST()) {
       const curMin = getMinutesInZone(NY_HM_FORMATTER, now);
 
       if (curMin >= 570 && curMin <= 960) { // 09:30 AM to 04:00 PM ET
-        return { isTradingDay: true, isOpenNow: true, sessionType: 'LIVE', status: 'MARKET_OPEN' };
+        return { isTradingDay: true, isOpenNow: true, sessionType: 'LIVE', status: 'MARKET_OPEN', lastTradingDay: dateISO };
       } else if (curMin < 570) {
-        return { isTradingDay: true, isOpenNow: false, sessionType: 'REGULAR', status: 'PRE_MARKET' };
+        return { isTradingDay: true, isOpenNow: false, sessionType: 'REGULAR', status: 'PRE_MARKET', lastTradingDay: computeExpectedLastTradingDay('PRE_MARKET', dateISO) };
       } else {
-        return { isTradingDay: true, isOpenNow: false, sessionType: 'REGULAR', status: 'POST_MARKET' };
+        return { isTradingDay: true, isOpenNow: false, sessionType: 'REGULAR', status: 'POST_MARKET', lastTradingDay: dateISO };
       }
     }
 
     // If dateISO < nyDate, it is a finalized completed session
-    return { isTradingDay: true, isOpenNow: false, sessionType: 'COMPLETED', status: 'POST_MARKET' };
+    return { isTradingDay: true, isOpenNow: false, sessionType: 'COMPLETED', status: 'POST_MARKET', lastTradingDay: dateISO };
   }
 
   // 2. If the asset's exchange is actively open right now, it is undeniably MARKET_OPEN
@@ -710,7 +721,8 @@ export function getAssetSessionStatus(categoryId, dateISO = getTodayIST()) {
       isOpenNow: true,
       sessionType: special ? special.type : 'LIVE',
       status: 'MARKET_OPEN',
-      specialSessionName: special ? special.name : null
+      specialSessionName: special ? special.name : null,
+      lastTradingDay: dateISO
     };
   }
 
@@ -722,7 +734,8 @@ export function getAssetSessionStatus(categoryId, dateISO = getTodayIST()) {
       isOpenNow: false,
       sessionType: 'NONE',
       status: 'NON_TRADING_DAY',
-      specialSessionName: null
+      specialSessionName: null,
+      lastTradingDay: computeExpectedLastTradingDay('NON_TRADING_DAY', dateISO)
     };
   }
 
@@ -732,7 +745,8 @@ export function getAssetSessionStatus(categoryId, dateISO = getTodayIST()) {
       isOpenNow: false,
       sessionType: 'COMPLETED',
       status: 'POST_MARKET',
-      specialSessionName: null
+      specialSessionName: null,
+      lastTradingDay: dateISO
     };
   }
 
@@ -744,9 +758,9 @@ export function getAssetSessionStatus(categoryId, dateISO = getTodayIST()) {
     const startMin = startH * 60 + startM;
 
     if (curMin < startMin) {
-      return { isTradingDay: true, isOpenNow: false, sessionType: special ? special.type : 'REGULAR', status: 'PRE_MARKET', specialSessionName: special ? special.name : null };
+      return { isTradingDay: true, isOpenNow: false, sessionType: special ? special.type : 'REGULAR', status: 'PRE_MARKET', specialSessionName: special ? special.name : null, lastTradingDay: computeExpectedLastTradingDay('PRE_MARKET', dateISO) };
     }
-    return { isTradingDay: true, isOpenNow: false, sessionType: special ? special.type : 'REGULAR', status: 'POST_MARKET', specialSessionName: special ? special.name : null };
+    return { isTradingDay: true, isOpenNow: false, sessionType: special ? special.type : 'REGULAR', status: 'POST_MARKET', specialSessionName: special ? special.name : null, lastTradingDay: dateISO };
   }
 
 
@@ -755,9 +769,9 @@ export function getAssetSessionStatus(categoryId, dateISO = getTodayIST()) {
     const curMin = getMinutesInZone(IST_HM_FORMATTER, now);
     // AMFI NAVs publish in late evening (22:00+ IST). Before 22:00 IST (1320 mins), status is PRE_MARKET
     if (curMin < 1320) {
-      return { isTradingDay: true, isOpenNow: false, sessionType: 'EOD_NAV', status: 'PRE_MARKET' };
+      return { isTradingDay: true, isOpenNow: false, sessionType: 'EOD_NAV', status: 'PRE_MARKET', lastTradingDay: computeExpectedLastTradingDay('PRE_MARKET', dateISO) };
     }
-    return { isTradingDay: true, isOpenNow: false, sessionType: 'EOD_NAV', status: 'POST_MARKET' };
+    return { isTradingDay: true, isOpenNow: false, sessionType: 'EOD_NAV', status: 'POST_MARKET', lastTradingDay: dateISO };
   }
 
   // For NPS schemes, Protean CRA NAV updates publish on T+1 morning or past 23:45 IST
@@ -765,9 +779,9 @@ export function getAssetSessionStatus(categoryId, dateISO = getTodayIST()) {
     const curMin = getMinutesInZone(IST_HM_FORMATTER, now);
     // Protean CRA NPS NAVs publish on T+1 morning or late night (23:45+ IST)
     if (curMin < 1425) { // 23:45 IST
-      return { isTradingDay: true, isOpenNow: false, sessionType: 'EOD_NAV', status: 'PRE_MARKET' };
+      return { isTradingDay: true, isOpenNow: false, sessionType: 'EOD_NAV', status: 'PRE_MARKET', lastTradingDay: computeExpectedLastTradingDay('PRE_MARKET', dateISO) };
     }
-    return { isTradingDay: true, isOpenNow: false, sessionType: 'EOD_NAV', status: 'POST_MARKET' };
+    return { isTradingDay: true, isOpenNow: false, sessionType: 'EOD_NAV', status: 'POST_MARKET', lastTradingDay: dateISO };
   }
 
   // Fallback for any other market category
@@ -775,7 +789,8 @@ export function getAssetSessionStatus(categoryId, dateISO = getTodayIST()) {
     isTradingDay: true,
     isOpenNow: false,
     sessionType: 'COMPLETED',
-    status: 'POST_MARKET'
+    status: 'POST_MARKET',
+    lastTradingDay: computeExpectedLastTradingDay('POST_MARKET', dateISO)
   };
 }
 

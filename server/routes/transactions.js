@@ -5,7 +5,7 @@ import { invalidateBuyCache } from './buyAnalysis.js';
 import { invalidateStockIntelligenceCache } from './stockIntelligence.js';
 import db from '../db.js';
 import { recalculateHoldingState } from '../services/recalculator.js';
-import { triggerEodRebuildIfPastDate } from '../services/eodSync.js';
+import { triggerEodRebuildIfPastDate, syncEodAfterPastDateTx } from '../services/eodSync.js';
 import { authenticateToken } from '../middleware/auth.js';
 import { deleteDividend, updateDividend } from '../services/dividendService.js';
 import { deleteStockSplit, updateStockSplit } from '../services/corporateActionService.js';
@@ -82,7 +82,7 @@ router.delete('/transactions/:id', authenticateToken, async (req, res) => {
       db.invalidateCache('loan_amortization');
     }
 
-    triggerEodRebuildIfPastDate(txs[0].date);
+    await syncEodAfterPastDateTx(txs[0].date);
 
     const isLiabilityTx = Boolean(txs[0].liability_id);
     if (!isLiabilityTx) {
@@ -169,7 +169,7 @@ router.put('/transactions/:id', authenticateToken, async (req, res) => {
       db.invalidateCache('liabilities');
       db.invalidateCache('loan_amortization');
     }
-    triggerEodRebuildIfPastDate(updates.date || txs[0].date);
+    await syncEodAfterPastDateTx(updates.date || txs[0].date);
 
     const isLiabilityTx = Boolean(txs[0].liability_id || updates.liability_id);
     if (!isLiabilityTx) {

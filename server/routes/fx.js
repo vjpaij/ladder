@@ -2,16 +2,20 @@ import express from 'express';
 import { fetchFxRate } from '../services/priceEngine.js';
 import { getHistoricalFxRate, getHistoricalFxRatesMap, getPersistedRate } from '../services/fxRateStore.js';
 import { getTodayIST, getLastTradingDay } from '../services/marketCalendar.js';
+import { healMissingHistoricalFxRates } from '../services/selfHealingService.js';
 
 const router = express.Router();
+let _lastFxHistoryHealAt = 0;
+const FX_HIST_HEAL_COOLDOWN_MS = 2 * 60 * 1000;
 
 // Live & Historical USD/INR Rate
 router.get('/fx-rate', async (req, res) => {
   try {
-    const { date } = req.query;
-    const liveRate = await fetchFxRate();
+    const { date, refresh } = req.query;
+    const force = refresh === 'true';
+    const liveRate = await fetchFxRate({ force });
     if (date) {
-      const todayStr = new Date().toISOString().split('T')[0];
+      const todayStr = getTodayIST();
       if (date >= todayStr) {
         return res.json({ rate: liveRate, date, isHistorical: false, timestamp: Date.now() });
       }
@@ -37,10 +41,21 @@ router.get('/fx-rate', async (req, res) => {
 // Real-time & Historical USD/INR Forex Series Endpoint
 router.get('/fx-history', async (req, res) => {
   try {
-    const { timeframe = '1Y', startDate, endDate } = req.query;
-    const liveRate = await fetchFxRate();
+    const { timeframe = '1Y', startDate, endDate, refresh } = req.query;
+    const forceRefresh = refresh === 'true';
     const today = getTodayIST();
     const lastFxTradingDay = getLastTradingDay(today, 'NYSE');
+
+    // Auto-heal stale historical FX cache before serving so the USD chart never stays stuck on an old date
+    const currentMap = getHistoricalFxRatesMap();
+    const latestCachedDate = Object.keys(currentMap || {}).sort().at(-1) || '';
+    const isStale = !latestCachedDate || latestCachedDate < lastFxTradingDay;
+    if (forceRefresh || (isStale && (Date.now() - _lastFxHistoryHealAt > FX_HIST_HEAL_COOLDOWN_MS))) {
+      _lastFxHistoryHealAt = Date.now();
+      await healMissingHistoricalFxRates().catch(() => {});
+    }
+
+    const liveRate = await fetchFxRate({ force: forceRefresh });
 
     // Merge cached historical weekday closes (excluding weekend placeholder bars > lastFxTradingDay)
     const historicalMap = getHistoricalFxRatesMap();
@@ -51,7 +66,9 @@ router.get('/fx-history', async (req, res) => {
         fxMap[d] = Number(r);
       }
     }
-    fxMap[lastFxTradingDay] = fxMap[lastFxTradingDay] || Number(liveRate.toFixed(4));
+    if (!fxMap[lastFxTradingDay] && liveRate > 0) {
+      fxMap[lastFxTradingDay] = Number(liveRate.toFixed(4));
+    }
 
     const sortedDates = Object.keys(fxMap).sort();
     if (sortedDates.length === 0) {

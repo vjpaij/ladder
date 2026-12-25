@@ -166,7 +166,7 @@ export default function HoldingDetailHeader({
             <div className="mt-1 flex items-center justify-end">
               {(() => {
                 const rawQuoteDate = detail?.quote?.quoteDate || holding?.quote_date || holding?.quoteDate || detail?.quote?.updated;
-                const status = getQuoteBadgeStatus(rawQuoteDate);
+                const status = getQuoteBadgeStatus(rawQuoteDate, detail?.quote?.lastTradingDay || null);
                 if (!status.formattedDate && !status.label) return null;
                 
                 return (

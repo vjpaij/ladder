@@ -7,7 +7,8 @@ import express from 'express';
 import fxRouter from '../routes/fx.js';
 import { buildCanonicalLivePriceMap } from './priceEngine.js';
 import { getHistoricalFxRatesMap, recordDailyFxRate } from './fxRateStore.js';
-import { parseCompactedHistoricalPricesStream } from './historicalPriceStore.js';
+import { parseCompactedHistoricalPricesStream, detectHalfAdjustedDates } from './historicalPriceStore.js';
+import { getQuoteBadgeStatus } from '../../src/utils/dateFormatter.js';
 import {
   sanitizeEodLogRow,
   isValidEodDbRow,
@@ -231,4 +232,46 @@ test('hasStaleActiveHistoricalPrices detects missed prior trading days on active
     }, '2026-12-17'),
     false
   );
+});
+
+test('detectHalfAdjustedDates blocks SBCL-style premature 2:1 bonus back-adjustment while allowing clean feeds', () => {
+  const storedSeries = {
+    '2026-12-11': 1263.2,
+    '2026-12-14': 1219.0,
+    '2026-12-15': 1170.6,
+    '2026-12-16': 1171.3,
+    '2026-12-17': 1188.3,
+    '2026-12-18': 1259.9
+  };
+  const corruptedYahoo = {
+    '2026-12-11': 1263.2,
+    '2026-12-14': 1219.0,
+    '2026-12-15': 390.2,
+    '2026-12-16': 390.43,
+    '2026-12-17': 396.1,
+    '2026-12-18': 419.97,
+    '2026-12-21': 378.0,
+    '2026-12-22': 376.23,
+    '2026-12-23': 388.47,
+    '2026-12-24': 385.4
+  };
+  const blocked = detectHalfAdjustedDates(corruptedYahoo, storedSeries, new Set());
+  for (const dt of ['2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18', '2026-12-21', '2026-12-22', '2026-12-23']) {
+    assert.ok(blocked.has(dt), `Expected ${dt} to be blocked as half-adjusted`);
+  }
+
+  const cleanFeed = {
+    '2026-12-14': 1219.0,
+    '2026-12-15': 1170.6,
+    '2026-12-16': 1171.3
+  };
+  assert.equal(detectHalfAdjustedDates(cleanFeed, storedSeries, new Set()).size, 0);
+});
+
+test('getQuoteBadgeStatus marks prior completed trading day up-to-date when backend passes holiday lastTradingDay', () => {
+  const status = getQuoteBadgeStatus('24 Dec 2026', '2026-12-24');
+  assert.equal(status.isUpToDate, true);
+  assert.equal(status.isLastTradingDay, true);
+  const stale = getQuoteBadgeStatus('20 Dec 2026', '2026-12-24');
+  assert.equal(stale.isUpToDate, false);
 });

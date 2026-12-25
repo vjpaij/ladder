@@ -3,7 +3,7 @@ import axios from 'axios';
 import AdmZip from 'adm-zip';
 import { db, updateCacheRow, getCacheEntry } from '../db.js';
 import { supabase } from '../supabaseClient.js';
-import { storeRate, getPersistedRate, getHistoricalFxRate, scheduleRetry, registerFetchFunction, recordDailyFxRate } from './fxRateStore.js';
+import { storeRate, getPersistedRate, getPersistedRateInfo, getHistoricalFxRate, getHistoricalFxRatesMap, scheduleRetry, registerFetchFunction, recordDailyFxRate } from './fxRateStore.js';
 import { getHistoricalPricesMap } from './historicalPriceStore.js';
 import { resolveCanonicalTicker, getCleanSymbol } from './stockIntelligence/symbolAliasService.js';
 import { invalidateAllPortfolioCaches } from './cacheCoordinator.js';
@@ -137,30 +137,48 @@ const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
  */
 let inFlightFxPromise = null;
 
-export async function fetchFxRate() {
+export async function fetchFxRate(options = {}) {
+  const force = Boolean(options?.force);
   const todayIST = getTodayIST();
-  if (!isAnyMarketOpen() && !isTradingDay(todayIST, 'NYSE') && !isTradingDay(todayIST, 'NSE')) {
-    const settledWeekendFx = getHistoricalFxRate(getLastTradingDay(todayIST, 'NYSE'));
+  const lastFxTradingDay = getLastTradingDay(todayIST, 'NYSE');
+  const histMap = getHistoricalFxRatesMap();
+  const hasLatestSettledFx = Boolean(histMap && histMap[lastFxTradingDay] > 0);
+  const isHolidayOrWeekend = !isAnyMarketOpen() && !isTradingDay(todayIST, 'NYSE') && !isTradingDay(todayIST, 'NSE');
+
+  // On non-trading days, return settled last-trading-day FX ONLY if we actually have it recorded.
+  // Never freeze forever on an older date (e.g., Dec 17 when Dec 24 is already closed).
+  if (!force && isHolidayOrWeekend && hasLatestSettledFx) {
+    const settledWeekendFx = getHistoricalFxRate(lastFxTradingDay);
     if (settledWeekendFx && settledWeekendFx > 0) {
-      liveQuoteCache.set('USDINR', { price: settledWeekendFx, updated: new Date().toISOString() });
+      liveQuoteCache.set('USDINR', { price: settledWeekendFx, updated: new Date().toISOString(), quoteDate: lastFxTradingDay });
       return settledWeekendFx;
     }
   }
 
   const cachedQuote = liveQuoteCache.get('USDINR');
-  if (cachedQuote && cachedQuote.price > 0 && cachedQuote.updated) {
+  if (!force && cachedQuote && cachedQuote.price > 0 && cachedQuote.updated && hasLatestSettledFx) {
     const ageMs = Date.now() - new Date(cachedQuote.updated).getTime();
-    // Cache for 15 minutes during active hours, 24 hours off-hours
-    const ttlMs = isAnyMarketOpen() ? (15 * 60 * 1000) : (24 * 60 * 60 * 1000);
+    // Cache for 15 minutes during active hours, 6 hours off-hours
+    const ttlMs = isAnyMarketOpen() ? (15 * 60 * 1000) : (6 * 60 * 60 * 1000);
     if (ageMs < ttlMs) {
       return cachedQuote.price;
     }
   }
 
-  // Fast-path: If a verified persisted rate exists on disk, use it immediately (< 0.1ms)
-  const persisted = getPersistedRate('USD_INR');
-  if (persisted && persisted > 0 && (!cachedQuote || !cachedQuote.price)) {
-    liveQuoteCache.set('USDINR', { price: persisted, updated: new Date().toISOString() });
+  // Check persisted rate using its REAL updatedAt timestamp (never overwrite updatedAt with "now"!)
+  const persistedInfo = getPersistedRateInfo('USD_INR');
+  const persisted = persistedInfo?.rate || null;
+  const persistedDate = persistedInfo?.updatedAt ? String(persistedInfo.updatedAt).slice(0, 10) : null;
+  const ttlMs = isAnyMarketOpen() ? (15 * 60 * 1000) : (6 * 60 * 60 * 1000);
+  const isPersistedFresh = Boolean(
+    !force &&
+    persisted && persisted > 0 &&
+    persistedInfo.ageMs < ttlMs &&
+    hasLatestSettledFx &&
+    persistedDate && persistedDate >= lastFxTradingDay
+  );
+  if (isPersistedFresh) {
+    liveQuoteCache.set('USDINR', { price: persisted, updated: persistedInfo.updatedAt, quoteDate: persistedDate });
     return persisted;
   }
 
@@ -171,6 +189,7 @@ export async function fetchFxRate() {
   inFlightFxPromise = (async () => {
     try {
       const todayStr = getTodayIST();
+      const targetRecordDate = isTradingDay(todayStr, 'NYSE') ? todayStr : getLastTradingDay(todayStr, 'NYSE');
       // Attempt 1: Yahoo Finance (primary) with retry & exponential backoff
       for (let attempt = 1; attempt <= 2; attempt++) {
         try {
@@ -180,6 +199,8 @@ export async function fetchFxRate() {
             storeRate('USD_INR', quote.price, 'yahoo-finance');
             if (isTradingDay(todayStr, 'NYSE')) {
               recordDailyFxRate(todayStr, quote.price);
+            } else if (!hasLatestSettledFx) {
+              recordDailyFxRate(targetRecordDate, quote.price);
             }
             return quote.price;
           }
@@ -194,10 +215,13 @@ export async function fetchFxRate() {
         try {
           const res = await axios.get('https://open.er-api.com/v6/latest/USD', { timeout: 4000 });
           if (res.data && res.data.rates && res.data.rates.INR) {
-            const rate = res.data.rates.INR;
+            const rate = Number(res.data.rates.INR);
+            liveQuoteCache.set('USDINR', { price: rate, updated: new Date().toISOString(), quoteDate: targetRecordDate });
             storeRate('USD_INR', rate, 'open-exchange-rates');
             if (isTradingDay(todayStr, 'NYSE')) {
               recordDailyFxRate(todayStr, rate);
+            } else if (!hasLatestSettledFx) {
+              recordDailyFxRate(targetRecordDate, rate);
             }
             return rate;
           }
@@ -223,12 +247,9 @@ export async function fetchFxRate() {
     }
   })();
 
-  // If we already have a reasonably recent cached or persisted rate, return it without blocking on network
-  if (cachedQuote && cachedQuote.price > 0) {
+  // If forced or missing settled FX date, wait for the real live fetch instead of returning stale Dec-17 data
+  if (!force && hasLatestSettledFx && cachedQuote && cachedQuote.price > 0) {
     return cachedQuote.price;
-  }
-  if (persisted && persisted > 0) {
-    return persisted;
   }
 
   return inFlightFxPromise;

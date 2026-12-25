@@ -164,18 +164,22 @@ router.get('/daily-pnl', authenticateToken, async (req, res) => {
     let liveTodayValuation;
     let fxRate;
     let todayTxs = [];
+    let hasBackdatedTxEnteredToday = false;
     let holdings = [];
     let liabilities = [];
 
     if (!forceRefresh && _todayValCache && now < _todayValCacheExpiry) {
       // Serve today's metrics from cache
-      ({ liveTodayValuation, fxRate, todayTxs, holdings, liabilities } = _todayValCache);
+      ({ liveTodayValuation, fxRate, todayTxs, hasBackdatedTxEnteredToday, holdings, liabilities } = _todayValCache);
     } else {
       fxRate = await fetchFxRate();
       holdings = await db.select('holdings');
       liabilities = await db.select('liabilities');
       const allTxs = await db.select('transactions');
       todayTxs = (allTxs || []).filter(t => t.date === todayStr);
+      hasBackdatedTxEnteredToday = (allTxs || []).some(t =>
+        t.date && t.date < todayStr && t.created_at && String(t.created_at).slice(0, 10) === todayStr
+      );
 
       const { livePriceMap, effectiveUsFx } = buildCanonicalLivePriceMap({
         holdings,
@@ -187,7 +191,7 @@ router.get('/daily-pnl', authenticateToken, async (req, res) => {
       });
       liveTodayValuation = computePortfolioValuation(holdings, liabilities, livePriceMap, effectiveUsFx);
 
-      _todayValCache = { liveTodayValuation, fxRate: effectiveUsFx, todayTxs, holdings, liabilities };
+      _todayValCache = { liveTodayValuation, fxRate: effectiveUsFx, todayTxs, hasBackdatedTxEnteredToday, holdings, liabilities };
       _todayValCacheExpiry = now + TODAY_VAL_TTL_MS;
     }
 
@@ -289,13 +293,15 @@ router.get('/daily-pnl', authenticateToken, async (req, res) => {
     let resolvedDebt = Number((liveTodayValuation.debt ?? (resolvedLoan + resolvedCredits)).toFixed(2));
 
     // When Indian market is closed/inactive and no Indian trades occurred today,
-    // carry forward yesterday's finalized close to prevent phantom price drift.
+    // carry forward yesterday's finalized close ONLY if yesterday's EOD log isn't stale
+    // from backdated transactions entered today.
     const hasInTxToday = todayTxs.some(t => {
       const h = holdings.find(x => x.id === t.holding_id);
       return h && (h.category_id === 'in_stocks' || h.category_id === 'indian_stocks');
     });
     const isInTrading = Boolean((inStocksStatus.status === 'MARKET_OPEN' || inStocksStatus.status === 'POST_MARKET' || isIndianMarketOpen()) && inStocksStatus.isTradingDay);
-    if (!isInTrading && !hasInTxToday && lastTradingLog && lastTradingLog.indian_stocks !== undefined) {
+    const isLastInStale = Boolean(lastTradingLog && lastTradingLog.indian_stocks !== undefined && Math.abs(resolvedInStocks - Number(lastTradingLog.indian_stocks)) > 1.0 && hasBackdatedTxEnteredToday);
+    if (!isInTrading && !hasInTxToday && !isLastInStale && lastTradingLog && lastTradingLog.indian_stocks !== undefined) {
       resolvedInStocks = lastTradingLog.indian_stocks;
     }
 
@@ -305,16 +311,28 @@ router.get('/daily-pnl', authenticateToken, async (req, res) => {
       return h && h.category_id === 'us_stocks';
     });
     const isUsTrading = Boolean((usStocksStatus.status === 'MARKET_OPEN' || usStocksStatus.status === 'POST_MARKET' || isUsMarketOpen()) && usStocksStatus.isTradingDay);
-    if (!isUsTrading && !hasUsTxToday && lastTradingLog && lastTradingLog.us_stocks !== undefined) {
+    const isLastUsStale = Boolean(lastTradingLog && lastTradingLog.us_stocks !== undefined && Math.abs(resolvedUsStocks - Number(lastTradingLog.us_stocks)) > 1.0 && hasBackdatedTxEnteredToday);
+    if (!isUsTrading && !hasUsTxToday && !isLastUsStale && lastTradingLog && lastTradingLog.us_stocks !== undefined) {
       resolvedUsStocks = lastTradingLog.us_stocks;
     }
 
     // Mutual funds, NPS, Bank savings, EPF, and liabilities reflect live canonical holdings/ledger balances on active days.
-    // On non-trading days with zero portfolio activity, all categories strictly carry forward yesterday's close below.
+    // On non-trading days with zero portfolio activity, carry forward yesterday's close unless backdated trades entered today diverged.
     const anyMarketTrading = Boolean(isInTrading || isUsTrading);
     const hasAnyTxToday = todayTxs.length > 0;
+    const isLastLogPortfolioStale = Boolean(
+      lastTradingLog && hasBackdatedTxEnteredToday && (
+        Math.abs(Number((liveTodayValuation.indian_stocks ?? 0).toFixed(2)) - Number(lastTradingLog.indian_stocks || 0)) > 1.0 ||
+        Math.abs(Number((liveTodayValuation.us_stocks ?? 0).toFixed(2)) - Number(lastTradingLog.us_stocks || 0)) > 1.0 ||
+        Math.abs(Number((liveTodayValuation.mutual_funds ?? 0).toFixed(2)) - Number(lastTradingLog.mutual_funds || 0)) > 1.0 ||
+        Math.abs(Number((liveTodayValuation.nps ?? 0).toFixed(2)) - Number(lastTradingLog.nps || 0)) > 1.0 ||
+        Math.abs(Number((liveTodayValuation.savings ?? 0).toFixed(2)) - Number(lastTradingLog.savings || 0)) > 0.05 ||
+        Math.abs(Number((liveTodayValuation.epf ?? 0).toFixed(2)) - Number(lastTradingLog.epf || 0)) > 0.05 ||
+        Math.abs(Number((liveTodayValuation.debt ?? 0).toFixed(2)) - Number(lastTradingLog.debt ?? ((lastTradingLog.loan || 0) + (lastTradingLog.credits || 0)))) > 0.05
+      )
+    );
 
-    if (!anyMarketTrading && !hasAnyTxToday && lastTradingLog) {
+    if (!anyMarketTrading && !hasAnyTxToday && !isLastLogPortfolioStale && lastTradingLog) {
       if (lastTradingLog.savings !== undefined) resolvedSavings = lastTradingLog.savings;
       if (lastTradingLog.epf !== undefined) resolvedEpf = lastTradingLog.epf;
       if (lastTradingLog.loan !== undefined) resolvedLoan = lastTradingLog.loan;
@@ -329,7 +347,7 @@ router.get('/daily-pnl', authenticateToken, async (req, res) => {
     let resolvedRbl = Number((liveTodayValuation.rbl ?? lastTradingLog?.rbl ?? 0).toFixed(2));
     let resolvedSbi = Number((liveTodayValuation.sbi ?? lastTradingLog?.sbi ?? 0).toFixed(2));
     let resolvedFederal = Number((liveTodayValuation.federal ?? lastTradingLog?.federal ?? 0).toFixed(2));
-    if (!anyMarketTrading && !hasAnyTxToday && lastTradingLog) {
+    if (!anyMarketTrading && !hasAnyTxToday && !isLastLogPortfolioStale && lastTradingLog) {
       if (lastTradingLog.hdfc !== undefined) resolvedHdfc = lastTradingLog.hdfc;
       if (lastTradingLog.indusind !== undefined) resolvedIndusind = lastTradingLog.indusind;
       if (lastTradingLog.idfc !== undefined) resolvedIdfc = lastTradingLog.idfc;
@@ -351,7 +369,7 @@ router.get('/daily-pnl', authenticateToken, async (req, res) => {
     let liabilityDelta = Number((resolvedDebt - prevLiabilities).toFixed(2));
 
     if (!anyMarketTrading && !hasAnyTxToday) {
-      if (prevTotalWealth > 0 && prevTotalAssets > 0) {
+      if (!isLastLogPortfolioStale && prevTotalWealth > 0 && prevTotalAssets > 0) {
         totalWealth = prevTotalWealth;
         totalAssets = prevTotalAssets;
         resolvedDebt = prevLiabilities;
@@ -500,7 +518,7 @@ router.get('/daily-pnl', authenticateToken, async (req, res) => {
       let resolvedRow = item;
 
       if (item.date === todayStr) {
-        const isTodayZeroPnl = !anyMarketTrading && !hasAnyTxToday && prevWealth > 0;
+        const isTodayZeroPnl = !anyMarketTrading && !hasAnyTxToday && !isLastLogPortfolioStale && prevWealth > 0;
         if (isTodayZeroPnl) {
           resolvedRow = { ...prevItem, date: item.date };
           wealth = prevWealth;

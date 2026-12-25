@@ -28,7 +28,7 @@ import { invalidateStockIntelligenceCache } from './stockIntelligence.js';
 import { invalidateSummaryCache } from './summary.js';
 import { invalidateTxDatesCache, invalidateCalendarValuationCache } from './calendar.js';
 import { resolveEquitySector } from '../services/stockIntelligence/buyAnalysisService.js';
-import { triggerEodRebuildIfPastDate } from '../services/eodSync.js';
+import { triggerEodRebuildIfPastDate, syncEodAfterPastDateTx } from '../services/eodSync.js';
 import { getLoanAmortizationData, settleAmortizationForMonth } from '../services/loanEngine.js';
 import { authenticateToken } from '../middleware/auth.js';
 import { recordDividend, getHoldingDividends } from '../services/dividendService.js';
@@ -886,6 +886,7 @@ router.get('/holding/:holdingId/detail', authenticateToken, async (req, res) => 
       // We detect the ratio between trade prices and Yahoo quotes and adapt the multiplier dynamically.
       const standardSplitMultipliers = [1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 10.0, 0.5, 0.4, 0.2, 0.1];
       const tradeScaleCheckpoints = [];
+      const sortedHpDates = Object.keys(histPrices).sort();
 
       for (const t of txs) {
         if ((['BUY', 'INVESTMENT', 'INVESTMENT (SIP)', 'SELL', 'REDEEM', 'REDEMPTION'].includes(t.type)) && Number(t.price) > 0) {
@@ -913,7 +914,31 @@ router.get('/holding/:holdingId/detail', authenticateToken, async (req, res) => 
                 bestRatio = sm;
               }
             }
-            tradeScaleCheckpoints.push({ date: tDate, scale: bestRatio });
+            let anchorDate = tDate;
+            // If upstream feed partially back-adjusted a recent window BEFORE this trade (e.g. SBCL Dec 15-23
+            // divided by 3 while Dec 14 stayed unadjusted and the user exited Dec 22 pre-bonus at ₹1069.20),
+            // walk backwards up to 21 days to anchor the scale multiplier directly at the drop onset date
+            // so the chart never renders a bogus cliff drop followed by a jump back on the trade date.
+            if (bestRatio > 1.25 && sortedHpDates.length >= 2) {
+              const expectedDrop = 1 / bestRatio;
+              for (let i = sortedHpDates.length - 1; i >= 1; i--) {
+                const hd = sortedHpDates[i];
+                if (hd > tDate) continue;
+                const daysDiff = (new Date(tDate).getTime() - new Date(hd).getTime()) / (1000 * 3600 * 24);
+                if (daysDiff > 21) break;
+                const prevP = Number(histPrices[sortedHpDates[i - 1]]) || 0;
+                const curP = Number(histPrices[hd]) || 0;
+                if (prevP > 0 && curP > 0) {
+                  const dropRatio = curP / prevP;
+                  const prevMatchesTradeScale = Math.abs(prevP - Number(t.price)) / Number(t.price) <= 0.35;
+                  if (prevMatchesTradeScale && Math.abs(dropRatio - expectedDrop) / expectedDrop <= 0.20) {
+                    anchorDate = hd;
+                    break;
+                  }
+                }
+              }
+            }
+            tradeScaleCheckpoints.push({ date: anchorDate, scale: bestRatio });
           }
         } else if (t.type === 'SPLIT' || t.type === 'BONUS') {
           // If a split or bonus exists, identify the market ex-date where historical prices dropped
@@ -1289,6 +1314,7 @@ router.get('/holding/:holdingId/detail', authenticateToken, async (req, res) => 
         dayChange: Number(dayChange.toFixed(quoteDigits)),
         dayChangePct,
         quoteDate: quoteDateStr || 'Latest Available',
+        lastTradingDay: getAssetSessionStatus(holding.category_id, today)?.lastTradingDay || null,
         currency: isUSStock ? 'USD' : 'INR'
       },
       fxRate: liveRate,
@@ -1581,8 +1607,8 @@ router.post('/add-investment', authenticateToken, async (req, res) => {
         scheduleAutoSyncFromPortfolio();
 
         await recalculateHoldingState(holdingId);
+        await syncEodAfterPastDateTx(txDate);
         invalidateAllPortfolioCaches({ includeTransactions: true, includeBuyAnalysis: true, includeBenchmark: true });
-        triggerEodRebuildIfPastDate(txDate);
         return res.json({ success: true, holdingId, action: 'bonus_applied' });
       }
 
@@ -1628,6 +1654,9 @@ router.post('/add-investment', authenticateToken, async (req, res) => {
         console.warn(`[Add-Investment] Live quote sync warning for ${symbolKey}:`, quoteErr.message);
       }
 
+      // Synchronize past-date EOD logs before responding so Calendar, Overview & Holdings match immediately
+      await syncEodAfterPastDateTx(txDate);
+
       // Synchronously invalidate response caches before responding so immediate client refresh sees fresh data
       invalidateHoldingsResponseCache();
       invalidateSummaryCache();
@@ -1639,7 +1668,6 @@ router.post('/add-investment', authenticateToken, async (req, res) => {
 
       // Background non-blocking tasks
       setImmediate(() => {
-        triggerEodRebuildIfPastDate(txDate);
         scheduleAutoSyncFromPortfolio(4000);
       });
 
@@ -1768,8 +1796,8 @@ router.post('/add-investment', authenticateToken, async (req, res) => {
       }
 
       await recalculateHoldingState(holdingId);
+      await syncEodAfterPastDateTx(txDate);
       invalidateAllPortfolioCaches({ includeTransactions: true, includeBenchmark: true });
-      triggerEodRebuildIfPastDate(txDate);
       return res.json({ success: true, holdingId, action: 'ledger_updated' });
     }
 
@@ -1875,8 +1903,8 @@ router.post('/add-investment', authenticateToken, async (req, res) => {
       db.invalidateCache('liabilities');
       db.invalidateCache('transactions');
       db.invalidateCache('loan_amortization');
+      await syncEodAfterPastDateTx(txDate);
       invalidateAllPortfolioCaches({ includeTransactions: true, includeBenchmark: true });
-      triggerEodRebuildIfPastDate(txDate);
       return res.json({ success: true, liabilityId, action: 'loan_ledger_updated' });
     }
 
@@ -1960,8 +1988,8 @@ router.post('/add-investment', authenticateToken, async (req, res) => {
       }
 
       await recalculateHoldingState(cardId);
+      await syncEodAfterPastDateTx(txDate);
       invalidateAllPortfolioCaches({ includeTransactions: true, includeBenchmark: true });
-      triggerEodRebuildIfPastDate(txDate);
       return res.json({ success: true, cardId, action: 'card_ledger_updated' });
     }
 

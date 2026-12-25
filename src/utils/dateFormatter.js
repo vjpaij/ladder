@@ -75,49 +75,80 @@ export function formatQuoteBadgeDate(dateStr) {
  * Unified Quote Badge Status Evaluator
  * Evaluates whether a quote date matches today or the latest completed trading session
  * and returns the appropriate styling flag (isUpToDate) and label (Today / Latest / As of).
+ *
+ * Accepts optional `expectedLastTradingDay` (ISO YYYY-MM-DD from backend `summary.marketStatus.*.lastTradingDay`)
+ * so frontend badges stay 100% synced with the backend dynamic market calendar (including NSE/NYSE holidays).
  */
-export function getQuoteBadgeStatus(dateInput) {
+function computeGoodFridayISO(year) {
+  const a = year % 19;
+  const b = Math.floor(year / 100);
+  const c = year % 100;
+  const d = Math.floor(b / 4);
+  const e = b % 4;
+  const f = Math.floor((b + 8) / 25);
+  const g = Math.floor((b - f + 1) / 3);
+  const h = (19 * a + b - d - g + 15) % 30;
+  const i = Math.floor(c / 4);
+  const k = c % 4;
+  const l = (32 + 2 * e + 2 * i - h - k) % 7;
+  const m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const month = Math.floor((h + l - 7 * m + 114) / 31);
+  const day = ((h + l - 7 * m + 114) % 31) + 1;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  dt.setUTCDate(dt.getUTCDate() - 2);
+  return dt.toISOString().slice(0, 10);
+}
+
+function isFallbackNseHoliday(isoDate) {
+  const mmdd = isoDate.slice(5, 10);
+  if (['01-26', '04-14', '05-01', '08-15', '10-02', '12-25'].includes(mmdd)) return true;
+  const y = parseInt(isoDate.slice(0, 4), 10);
+  return Number.isFinite(y) && isoDate === computeGoodFridayISO(y);
+}
+
+export function getQuoteBadgeStatus(dateInput, expectedLastTradingDay = null) {
   if (!dateInput) return { isUpToDate: false, isToday: false, isLastTradingDay: false, label: '', formattedDate: '' };
 
   const formattedDate = formatQuoteBadgeDate(dateInput) || String(dateInput);
   const now = new Date();
-  const todayISO = now.toISOString().split('T')[0];
-  const todayFormatted = now.toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' }).replace(/\//g, '-');
-  const todayShort = now.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+  const istDateFmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' });
+  const todayISO = istDateFmt.format(now);
+  const [ty, tm, td] = todayISO.split('-');
+  const todayFormatted = `${td}-${tm}-${ty}`;
+  const todayShort = new Date(Date.UTC(Number(ty), Number(tm) - 1, Number(td))).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'UTC' });
 
-  // Most recent completed trading day (walking back weekend and pre-market hours)
-  // In IST, before market open (09:15 AM IST), the current calendar date's session has not taken place yet,
-  // so yesterday (or Friday if Monday morning) is the authoritative completed market session.
-  const istFormatter = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Kolkata',
-    hour: 'numeric',
-    minute: 'numeric',
-    hour12: false
-  });
-  const parts = istFormatter.formatToParts(now);
-  const hour = parseInt(parts.find(p => p.type === 'hour')?.value || '0', 10);
-  const minute = parseInt(parts.find(p => p.type === 'minute')?.value || '0', 10);
-  const curMin = hour * 60 + minute;
-  const isPreMarket = curMin < 555; // Before 09:15 AM IST
+  let lastISO = null;
+  if (expectedLastTradingDay && /^\d{4}-\d{2}-\d{2}$/.test(String(expectedLastTradingDay).slice(0, 10))) {
+    lastISO = String(expectedLastTradingDay).slice(0, 10);
+  } else {
+    const istTimeFmt = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      hour: 'numeric',
+      minute: 'numeric',
+      hour12: false
+    });
+    const parts = istTimeFmt.formatToParts(now);
+    const hour = parseInt(parts.find(p => p.type === 'hour')?.value || '0', 10);
+    const minute = parseInt(parts.find(p => p.type === 'minute')?.value || '0', 10);
+    const isPreMarket = (hour * 60 + minute) < 555; // Before 09:15 AM IST
 
-  // Known Special Weekend Trading Dates (Diwali Muhurat Trading & Disaster Recovery Sessions)
-  const SPECIAL_WEEKEND_TRADING_DATES = new Set([
-    '2024-03-02', '2024-05-18', '2024-11-01',
-    '2025-10-21', '2026-10-20', '2026-11-08',
-    '2027-10-29', '2028-10-18'
-  ]);
-
-  const lastTradingDate = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
-  if (isPreMarket) {
-    lastTradingDate.setDate(lastTradingDate.getDate() - 1);
+    const cursor = new Date(`${todayISO}T12:00:00Z`);
+    if (isPreMarket) cursor.setUTCDate(cursor.getUTCDate() - 1);
+    for (let i = 0; i < 15; i++) {
+      const iso = cursor.toISOString().slice(0, 10);
+      const dow = cursor.getUTCDay();
+      if (dow !== 0 && dow !== 6 && !isFallbackNseHoliday(iso)) {
+        lastISO = iso;
+        break;
+      }
+      cursor.setUTCDate(cursor.getUTCDate() - 1);
+    }
+    if (!lastISO) lastISO = todayISO;
   }
-  while ((lastTradingDate.getDay() === 0 || lastTradingDate.getDay() === 6) && !SPECIAL_WEEKEND_TRADING_DATES.has(lastTradingDate.toISOString().split('T')[0])) {
-    lastTradingDate.setDate(lastTradingDate.getDate() - 1);
-  }
 
-  const lastISO = lastTradingDate.toISOString().split('T')[0];
-  const lastFormatted = lastTradingDate.toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' }).replace(/\//g, '-');
-  const lastShort = lastTradingDate.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+  const [ly, lm, ld] = lastISO.split('-');
+  const lastFormatted = `${ld}-${lm}-${ly}`;
+  const lastShort = new Date(Date.UTC(Number(ly), Number(lm) - 1, Number(ld))).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'UTC' });
 
   // Normalize strings for matching (e.g. Sept vs Sep, dashes vs slashes)
   const normalize = (s) => (s || '').toLowerCase().replace(/sept/g, 'sep').replace(/[^a-z0-9]/g, '');

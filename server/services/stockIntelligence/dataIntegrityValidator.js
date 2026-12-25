@@ -21,6 +21,12 @@ function cleanSym(symbol) {
  * Known corporate action registry for Indian and US equities in portfolio
  */
 const KNOWN_CORPORATE_ACTIONS = {
+  'SBCL': {
+    date: '2026-12-24',
+    type: 'BONUS',
+    factor: 1 / 3, // 2:1 Bonus issue (ex-date & record date 24 Dec 2026, deemed allotment 28 Dec 2026)
+    description: '2:1 Bonus issue ex-date 24 Dec 2026 (2 new shares per 1 held; deemed allotment 28 Dec 2026)'
+  },
   'VEDL': {
     date: '2026-04-30',
     type: 'DEMERGER',

@@ -404,6 +404,74 @@ async function _flushHistoricalPricesToFile() {
 }
 
 /**
+ * Detects upstream feed partial corporate-action back-adjustment anomalies
+ * (e.g., Yahoo Finance dividing Dec 15-23 closes of SBCL by 3 for a 2:1 bonus
+ * while leaving Dec 14 and earlier unadjusted and omitting events.splits).
+ *
+ * Returns a Set of ISO dates where the upstream `officialMap` value MUST NOT
+ * overwrite clean stored pre-ex-date closes in `storedSeries`.
+ */
+export function detectHalfAdjustedDates(officialMap = {}, storedSeries = {}, splitEventDates = new Set()) {
+  const blockedDates = new Set();
+  const offDates = Object.keys(officialMap).filter(d => Number(officialMap[d]) > 0).sort();
+  if (offDates.length < 2) return blockedDates;
+
+  for (let i = 1; i < offDates.length; i++) {
+    const prevDate = offDates[i - 1];
+    const curDate = offDates[i];
+    const prevOff = Number(officialMap[prevDate]);
+    const curOff = Number(officialMap[curDate]);
+    if (!(prevOff > 0 && curOff > 0)) continue;
+
+    const stepRatio = prevOff / curOff; // ~3.0 for 2:1 bonus, ~2.0 for 1:1 bonus / 2:1 split, etc.
+    const isDrop = stepRatio >= 1.35; // >26% single-day drop in upstream feed
+    if (!isDrop) continue;
+
+    const hasConfirmedSplitEvent = splitEventDates && splitEventDates.has(curDate);
+    const storedPrev = Number(storedSeries[prevDate]);
+    const storedCur = Number(storedSeries[curDate]);
+
+    // Case 1: Stored series agrees with upstream BEFORE the drop, AND disagrees by ~stepRatio AFTER the drop
+    const prevMatches = storedPrev > 0 && Math.abs(storedPrev - prevOff) / prevOff <= 0.12;
+    const curOnPreScale = storedCur > 0 && Math.abs((storedCur / curOff) - stepRatio) / stepRatio <= 0.18;
+
+    if (prevMatches && curOnPreScale) {
+      // Upstream only back-adjusted starting at curDate (or premature window).
+      // Block overwriting every date from curDate forward that stays on the depressed ~1/stepRatio scale
+      // while matching either stored pre-drop bars or staying disconnected from prevOff.
+      for (let j = i; j < offDates.length; j++) {
+        const d = offDates[j];
+        const oVal = Number(officialMap[d]);
+        if (!(oVal > 0)) continue;
+        const sVal = Number(storedSeries[d]);
+        const storedMatchesUnadjusted = sVal > 0 && Math.abs((sVal / oVal) - stepRatio) / stepRatio <= 0.22;
+        const stillDepressed = !hasConfirmedSplitEvent && oVal <= prevOff * (1.25 / stepRatio);
+        if (storedMatchesUnadjusted || (sVal > 0 && stillDepressed && Math.abs(sVal - prevOff) / prevOff <= 0.35)) {
+          blockedDates.add(d);
+        } else if (!hasConfirmedSplitEvent && !sVal && stillDepressed) {
+          blockedDates.add(d);
+        } else {
+          break;
+        }
+      }
+      if (blockedDates.size > 0) {
+        return blockedDates;
+      }
+    }
+
+    // Case 2: Single-day unexplained drop with NO split event where storedCur is already clean near storedPrev
+    if (!hasConfirmedSplitEvent && storedCur > 0 && storedPrev > 0) {
+      const storedDelta = Math.abs(storedCur - storedPrev) / storedPrev;
+      if (storedDelta <= 0.18 && Math.abs(storedPrev - prevOff) / prevOff <= 0.12) {
+        blockedDates.add(curDate);
+      }
+    }
+  }
+
+  return blockedDates;
+}
+
+/**
  * Fetch historical prices for a specific symbol from official sources
  */
 export async function fetchHistoricalPricesForSymbol(symbol, category = 'in_stocks', startDate = null) {
@@ -607,17 +675,34 @@ export async function ensureHistoricalPricesForSymbol(symbol, category = 'in_sto
 
   if (Object.keys(fresh).length > 0) {
     const targetKey = cleanSym;
-    historicalPricesCache[targetKey] = { ...(historicalPricesCache[targetKey] || {}), ...fresh };
+    const prevSeries = historicalPricesCache[targetKey] || {};
+    const combinedPreview = { ...prevSeries, ...fresh };
+    const blocked = detectHalfAdjustedDates(fresh, prevSeries);
+    const safeFresh = {};
+    for (const [d, p] of Object.entries(fresh)) {
+      if (blocked.has(d) && prevSeries[d] !== undefined) continue;
+      if (blocked.has(d) && prevSeries[d] === undefined) continue;
+      safeFresh[d] = p;
+    }
+    if (blocked.size > 0) {
+      console.warn(`[Historical Pricing] Skipped ${blocked.size} half-adjusted upstream date(s) for ${symbol}: ${[...blocked].slice(0, 5).join(', ')}`);
+    }
+    historicalPricesCache[targetKey] = { ...prevSeries, ...safeFresh };
+    if (Object.keys(historicalPricesCache[targetKey]).length === 0) {
+      historicalPricesCache[targetKey] = combinedPreview;
+    }
     if (symbol !== targetKey) {
       historicalPricesCache[symbol] = historicalPricesCache[targetKey];
     }
     if (cleanCanonical && cleanCanonical !== targetKey) {
-      historicalPricesCache[cleanCanonical] = { ...(historicalPricesCache[cleanCanonical] || {}), ...fresh };
+      historicalPricesCache[cleanCanonical] = { ...(historicalPricesCache[cleanCanonical] || {}), ...safeFresh };
     }
-    const freshDates = Object.keys(fresh).sort();
-    console.log(`[Historical Pricing] Auto-populated ${freshDates.length} historical quotes for ${symbol}. Latest: ${freshDates[freshDates.length - 1]}`);
-    // Save to disk atomically
-    await saveHistoricalPricesToFile();
+    const freshDates = Object.keys(safeFresh).sort();
+    if (freshDates.length > 0) {
+      console.log(`[Historical Pricing] Auto-populated ${freshDates.length} historical quotes for ${symbol}. Latest: ${freshDates[freshDates.length - 1]}`);
+      // Save to disk atomically
+      await saveHistoricalPricesToFile();
+    }
     return historicalPricesCache[targetKey];
   }
 

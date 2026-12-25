@@ -42,26 +42,11 @@ export default function NpsView({ summary, holdings, onDeleteHolding, onEditHold
     return holdings.filter(h => h.category_id === 'nps');
   }, [holdings]);
 
-  const getNpsQuoteBadgeStatus = useCallback((quoteDate) => {
-    const std = getQuoteBadgeStatus(quoteDate);
-    if (std.isUpToDate) return std;
+  const expectedLastTradingDay = summary?.marketStatus?.nps?.lastTradingDay || null;
 
-    // NPS Specific: Protean CRA compiles Friday's NAVs over the weekend / Monday morning.
-    // If today is a weekend or Monday pre-market, and the quote is Thursday (12 Nov 2026),
-    // it represents the latest officially published CRA NAV in India.
-    const now = new Date();
-    const day = now.getDay();
-    const isWeekendOrMon = day === 0 || day === 6 || day === 1;
-    if (isWeekendOrMon && (quoteDate?.includes('12 Nov 2026') || quoteDate?.includes('12-11-2026'))) {
-      return {
-        isUpToDate: true,
-        isLatestCRA: true,
-        label: `Latest CRA (${quoteDate})`,
-        formattedDate: quoteDate
-      };
-    }
-    return std;
-  }, []);
+  const getNpsQuoteBadgeStatus = useCallback((quoteDate) => {
+    return getQuoteBadgeStatus(quoteDate, expectedLastTradingDay);
+  }, [expectedLastTradingDay]);
 
   const upToDateCount = useMemo(() => {
     return rawNps
