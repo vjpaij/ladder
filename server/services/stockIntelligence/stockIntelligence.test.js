@@ -394,13 +394,13 @@ test('Rule 2: Fresh buy position held <= 5 trading days with loss < 8% is protec
   assert.equal(results[0].totalActionShares, 0, 'Total action shares must be 0');
 });
 
-test('Rule 2: Fresh buy position dropping >= 8% triggers hard circuit-breaker de-risk trim', () => {
+test('Rule 2: Fresh buy position dropping >= 15% triggers catastrophe GTT full exit', () => {
   const prices = weekdays(300, '2023-01-02');
   const dates = Object.keys(prices).sort();
   const today = dates.at(-1);
   const buyDate = dates.at(-3);
   const buyPrice = prices[buyDate];
-  const cmp = Number((buyPrice * 0.90).toFixed(2));
+  const cmp = Number((buyPrice * 0.84).toFixed(2));
   prices[today] = cmp;
 
   const holdings = [{
@@ -430,7 +430,7 @@ test('Rule 2: Fresh buy position dropping >= 8% triggers hard circuit-breaker de
   });
 
   assert.equal(results.length, 1);
-  assert.equal(results[0].state, 'FULL_EXIT_CANDIDATE', 'Hard -8% loss on unproven position triggers 100% full exit');
+  assert.equal(results[0].state, 'FULL_EXIT_CANDIDATE', 'Hard -15% catastrophe loss on unproven position triggers 100% full exit');
   assert.equal(results[0].action, 'FULL_EXIT', 'Action must be FULL_EXIT');
   assert.equal(results[0].suggestedSellQuantity, 100, 'Must exit 100% of unproven position (no split to distant 30w-SMA)');
   assert.equal(results[0].stagedExitPlan?.isSingleStageStop, true, 'Must use single-stage 100% capital defense');
@@ -686,15 +686,15 @@ test('Rule 12: Adaptive IPO Crash & Risk Protection Engine triggers defensive tr
   const entryPrice = 110;
   const entryDate = dates[10];
 
-  // Case A: Price drops below stop floor (e.g. 98, -10.9% from entry 110)
-  const breachPrice = 98;
+  // Case A: Price drops below -15% catastrophe GTT (e.g. 92, -16.4% from entry 110)
+  const breachPrice = 92;
   const holdingsBreach = [{ id: 'ipo1', symbol: 'IPORUNNER', category_id: 'in_stocks', quantity: 600, current_price: breachPrice }];
   const [trimAnalysis] = buildStockAnalyses(holdingsBreach, { IPORUNNER: prices }, {
     today,
     transactions: [{ holding_id: 'ipo1', type: 'BUY', date: entryDate, quantity: 600, price: entryPrice }]
   });
 
-  assert.equal(trimAnalysis.state, 'FULL_EXIT_CANDIDATE', 'Unproven IPO breaching -8% stop must trigger FULL_EXIT_CANDIDATE');
+  assert.equal(trimAnalysis.state, 'FULL_EXIT_CANDIDATE', 'Unproven IPO breaching -15% catastrophe stop must trigger FULL_EXIT_CANDIDATE');
   assert.equal(trimAnalysis.action, 'FULL_EXIT', 'Unproven IPO breaching -8% stop must trigger FULL_EXIT');
   assert.equal(trimAnalysis.suggestedSellQuantity, 600, 'Breached unproven IPO must suggest 100% position exit');
   assert.ok(trimAnalysis.stopFloorBreached, 'stopFloorBreached must be true');
@@ -745,7 +745,7 @@ test('Rule 14: Next Day Action Plan GTT Engine enforces unified 100% quantity pa
 
   for (const sl of plan.stopLossActions) {
     assert.equal(sl.targetQty, sl.qty, `${sl.symbol} GTT targetQty must equal 100% of held shares`);
-    assert.ok(['INITIAL_10PCT', 'SMA30_TREND_EXIT'].includes(sl.tier), `${sl.symbol} tier (${sl.tier}) must be INITIAL_10PCT or SMA30_TREND_EXIT`);
+    assert.ok(['INITIAL_15PCT', 'SMA30_TREND_EXIT'].includes(sl.tier), `${sl.symbol} tier (${sl.tier}) must be INITIAL_15PCT or SMA30_TREND_EXIT`);
   }
 });
 
@@ -753,7 +753,7 @@ test('Rule 15: Canonical GTT parity matches Sell Analysis and Universe unlocks >
   const { resolveCanonicalGttOrder } = await import('./analysisService.js');
   const { buildBuyAnalyses } = await import('./buyAnalysisService.js');
 
-  // 1. Canonical M6 GTT parity: unproven <15% position anchors 100% shares to -10% flash stop
+  // 1. Canonical Option A GTT parity: unproven <15% position anchors 100% shares to -15% catastrophe GTT (-10% Fri alert)
   const prices = weekdays(300, '2023-01-02');
   const dates = Object.keys(prices).sort();
   const today = dates.at(-1);
@@ -770,7 +770,7 @@ test('Rule 15: Canonical GTT parity matches Sell Analysis and Universe unlocks >
   const gtt = resolveCanonicalGttOrder(analysis, null);
   assert.equal(gtt.targetSlPrice, analysis.stagedExitPlan.tranche1.triggerPrice, 'GTT trigger must equal Sell Analysis trigger');
   assert.equal(gtt.targetQty, 100, 'GTT quantity must protect 100% of shares');
-  assert.equal(gtt.tier, 'INITIAL_10PCT');
+  assert.equal(gtt.tier, 'INITIAL_15PCT');
 
   // 2. Option A Stage 2 leader test: small/mid-cap strong momentum runner retains BUY/STRONG_BUY
   const spikePrices = weekdays(300, '2023-01-02');
@@ -824,46 +824,46 @@ test('Rule 16: Blended 3M/6M RS Velocity, 50% Extended Runner Tranche 1, M6 -10%
   assert.ok(accel && cool, 'Both candidates must be analyzed');
   assert.ok(accel.normalizedRs > cool.normalizedRs, `Accelerating 3M breakout RS (${accel.normalizedRs}) must outscore cooling 6M spike (${cool.normalizedRs})`);
 
-  // 2. Action Plan: Extended runner receives 50% Tranche 1 and M6 -10% Flash Stop parity
+  // 2. Action Plan: Extended runner receives 50% Tranche 1 and Option A -15% Catastrophe GTT parity
   const plan = await generateActionPlan({ externalCashBudget: 200000, forceRefresh: true });
   const extBuy = plan.immediateBuys.find(b => !b.isOwned && b.stance === 'EXTENDED_RUNNER');
   if (extBuy) {
     assert.ok(extBuy.actionType.includes('TRANCHE 1 (50%'), `Extended new buy ${extBuy.symbol} must be tagged TRANCHE 1 (50%), got ${extBuy.actionType}`);
-    const expectedM6Sl = Math.round(extBuy.cmp * 90) / 100;
-    assert.equal(extBuy.sl, expectedM6Sl, `Extended new buy ${extBuy.symbol} SL (${extBuy.sl}) must match M6 -10% flash stop (${expectedM6Sl})`);
+    const expectedCatSl = Math.round(extBuy.cmp * 85) / 100;
+    assert.equal(extBuy.sl, expectedCatSl, `Extended new buy ${extBuy.symbol} SL (${extBuy.sl}) must match Option A -15% catastrophe GTT (${expectedCatSl})`);
   }
 
   // 3. Clean 8-column CSV excludes UP_TO_DATE & QUEUED bloat
   const { rows } = buildActionPlanCsv({
-    immediateBuys: [{ symbol: 'TESTA', name: 'Test A', cmp: 100, actionShares: 10, actionValue: 1000, sl: 90, isOwned: false, actionType: 'BUY - TRANCHE 1 (50% - EXTENDED)', extAbove30w: 42 }],
+    immediateBuys: [{ symbol: 'TESTA', name: 'Test A', cmp: 100, actionShares: 10, actionValue: 1000, sl: 85, isOwned: false, actionType: 'BUY - TRANCHE 1 (50% - EXTENDED)', extAbove30w: 42 }],
     sells: [],
     stopLossActions: [
-      { symbol: 'KEEP', name: 'Keep Ltd', cmp: 200, qty: 10, targetQty: 10, targetSlPrice: 180, isActionRequired: false, gttStatus: 'UP_TO_DATE' },
-      { symbol: 'RAISE', name: 'Raise Ltd', cmp: 300, qty: 20, targetQty: 20, targetSlPrice: 270, activeGttPrice: 240, isActionRequired: true, gttStatus: 'ACTION_REQUIRED_AMEND' }
+      { symbol: 'KEEP', name: 'Keep Ltd', cmp: 200, qty: 10, targetQty: 10, targetSlPrice: 170, isActionRequired: false, gttStatus: 'UP_TO_DATE' },
+      { symbol: 'RAISE', name: 'Raise Ltd', cmp: 300, qty: 20, targetQty: 20, targetSlPrice: 255, activeGttPrice: 240, isActionRequired: true, gttStatus: 'ACTION_REQUIRED_AMEND' }
     ]
   });
   assert.equal(rows.length, 3, 'Header + 1 buy + 1 actionable GTT update = 3 rows (excluding UP_TO_DATE)');
   assert.equal(rows[0].length, 8, 'Clean CSV must have 8 columns');
   assert.equal(rows[1][0], 'BUY (50% TRANCHE 1)');
-  assert.equal(rows[2][0], 'AMEND GTT SL');
+  assert.equal(rows[2][0], 'AMEND CAT. GTT');
 });
 
-test('Rule 17: Winner Profit-Lock GTT prevents lagged 30w-SMA stops below cost & Bonus corp actions normalize cost and invalidate pre-bonus GTTs', async () => {
+test('Rule 17: Option A Winner Catastrophe GTT uses 30w-SMA -7% wick buffer floored at -15% avg & Bonus corp actions invalidate pre-bonus GTTs', async () => {
   const { resolveCanonicalGttOrder, resolveWinnerStopTarget } = await import('./analysisService.js');
 
-  // 1a. Winner +35% where lagged 30w-SMA (65) sits far below avg (100): must lock profit (>= 115), never -35% below avg
-  const lock35 = resolveWinnerStopTarget({ pnlPct: 35, avg: 100, cmp: 135, sma30: 65, atrFloor: 118 });
-  assert.ok(lock35 >= 115 && lock35 < 135, `Winner +35% profit lock (${lock35}) must be >= 115 and < 135 even when sma30=65`);
+  // 1a. Winner +35% where lagged 30w-SMA (65) sits far below avg (100): catastrophe floor is avg * 0.85 = 85 (zero cmp*0.85 oscillation)
+  const lock35 = resolveWinnerStopTarget({ avg: 100, cmp: 135, sma30: 65, atrFloor: 118 });
+  assert.equal(lock35, 85, `Winner +35% with lagged sma30=65 must floor catastrophe GTT at avg*0.85=85, got ${lock35}`);
 
-  // 1b. Winner +20% where lagged 30w-SMA (65) sits far below avg (100): must protect at least breakeven + 1% (>= 101)
-  const lock20 = resolveWinnerStopTarget({ pnlPct: 20, avg: 100, cmp: 120, sma30: 65, atrFloor: 108 });
-  assert.ok(lock20 >= 101 && lock20 < 120, `Winner +20% profit lock (${lock20}) must be >= 101 and < 120 even when sma30=65`);
+  // 1b. Winner +20% where lagged 30w-SMA (65) sits far below avg (100): catastrophe floor is avg * 0.85 = 85
+  const lock20 = resolveWinnerStopTarget({ avg: 100, cmp: 120, sma30: 65, atrFloor: 108 });
+  assert.equal(lock20, 85, `Winner +20% with lagged sma30=65 must floor catastrophe GTT at avg*0.85=85, got ${lock20}`);
 
-  // 1c. Deep multibagger where 30w-SMA is ALREADY above avg (Rule 13 normal trend-ride) still tracks 30w-SMA directly
-  const trend100 = resolveWinnerStopTarget({ pnlPct: 100, avg: 100, cmp: 200, sma30: 165, atrFloor: 170 });
-  assert.equal(trend100, 165, 'When 30w-SMA >= profit-lock floor, M6 Rule 13 keeps pure 30w-SMA ride');
+  // 1c. Deep multibagger where 30w-SMA (165) is well above avg (100): 7% wick buffer below 30w-SMA = 153.45
+  const trend100 = resolveWinnerStopTarget({ avg: 100, cmp: 200, sma30: 165, atrFloor: 170 });
+  assert.equal(trend100, 153.45, 'When 30w-SMA*0.93 >= avg*0.85, Option A places catastrophe GTT 7% below 30w-SMA');
 
-  // 2. Full buildStockAnalyses parity: recovery rally (+34%) with depressed 30w-SMA
+  // 2. Full buildStockAnalyses parity: recovery rally (+35%) with depressed 30w-SMA
   const sym = 'WINLOCK';
   const baseDates = Object.keys(weekdays(220, '2025-01-01')).sort();
   const winPrices = {};
@@ -882,7 +882,8 @@ test('Rule 17: Winner Profit-Lock GTT prevents lagged 30w-SMA stops below cost &
     { today: winToday, transactions: [{ holding_id: 'h_winlock', symbol: sym, date: winBuyDate, type: 'BUY', quantity: 50, price: winAvg, total_amount: winAvg * 50 }], fundamentalsMap: { [sym]: { status: 'AVAILABLE', opmTrendDirection: 'EXPANDING' } } }
   );
   const winGtt = resolveCanonicalGttOrder(winAnalysis, null);
-  assert.ok(winGtt.targetSlPrice >= winAvg * 1.15, `GTT (${winGtt.targetSlPrice}) must lock >= +15% above avg (${(winAvg * 1.15).toFixed(2)}), not lagged SMA (${winAnalysis.sma30Week})`);
+  const expectedWinCat = Math.round(Math.max(winAvg * 0.85, winAnalysis.sma30Week * 0.93) * 100) / 100;
+  assert.equal(winGtt.targetSlPrice, expectedWinCat, `GTT (${winGtt.targetSlPrice}) must equal max(avg*0.85, sma30*0.93) (${expectedWinCat})`);
   assert.equal(winGtt.targetSlPrice, winAnalysis.stagedExitPlan.tranche1.triggerPrice, 'Sell Analysis and GTT must match identically');
 
   // 3. Post-BONUS corporate action normalization & stale pre-bonus GTT invalidation (TECHM pattern)
@@ -953,14 +954,18 @@ test('Rule 18: Action Plan enforces owned EXTENDED_RUNNER + cushion guard, 50% s
   const plan = await generateActionPlan({ userId: 'vijaypaij@gmail.com', forceRefresh: true });
   assert.equal(plan.ruleVersion, ACTION_PLAN_RULE_VERSION, 'Action plan must stamp canonical ruleVersion');
 
-  const laurusImmediate = (plan.immediateBuys || []).find(b => b.symbol === 'LAURUSLABS');
-  assert.equal(laurusImmediate, undefined, 'Extended unproven owned holding (< +15% cushion) must NOT appear in immediateBuys');
-
-  const laurusQueued = (plan.queuedBuys || []).find(q => q.symbol === 'LAURUSLABS');
-  if (laurusQueued) {
-    assert.equal(laurusQueued.executionStatus, 'STAND ASIDE (AWAIT PULLBACK)');
-    assert.equal(laurusQueued.actionShares, 0);
-    assert.equal(laurusQueued.actionValue, 0);
+  // Verify every owned EXTENDED_RUNNER obeys Rule 45: < +15% cushion stays STAND ASIDE, >= +15% stages at 50%
+  const laurusEntry = [...(plan.immediateBuys || []), ...(plan.queuedBuys || [])].find(b => b.symbol === 'LAURUSLABS');
+  if (laurusEntry && laurusEntry.isOwned && laurusEntry.avgPrice > 0) {
+    const laurusPnlPct = ((laurusEntry.cmp / laurusEntry.avgPrice) - 1) * 100;
+    if (laurusPnlPct < 15) {
+      assert.equal((plan.immediateBuys || []).find(b => b.symbol === 'LAURUSLABS'), undefined, 'Extended unproven owned holding (< +15% cushion) must NOT appear in immediateBuys');
+      assert.equal(laurusEntry.executionStatus, 'STAND ASIDE (AWAIT PULLBACK)');
+      assert.equal(laurusEntry.actionShares, 0);
+      assert.equal(laurusEntry.actionValue, 0);
+    } else if (laurusEntry.stance === 'EXTENDED_RUNNER') {
+      assert.ok(laurusEntry.actionType.includes('TRANCHE 1 (50%'), `Proven extended owned holding (+${laurusPnlPct.toFixed(1)}%) must stage at 50%, got ${laurusEntry.actionType}`);
+    }
   }
 
   // Any owned EXTENDED_RUNNER that IS funded must be 50% staged and never have an uncovered > -15% blended SL trap
@@ -1060,4 +1065,61 @@ test('Rule 21: Multi-Buy 55% Split distributes Strike/Staggered budget across >=
       }
     }
   }
+});
+
+test('Rule 22: Option A (OptA2) fixes legacy -8% ratchet, cmp*0.85/30% cliff oscillation, alias lookup, and intraday wick buffers', async () => {
+  const { resolveCanonicalGttOrder, resolveWinnerStopTarget } = await import('./analysisService.js');
+  const { lookupActiveStopLoss } = await import('./repository.js');
+
+  // 1. Legacy INITIAL_8PCT ratchet fix (TIMEX class): never locks -8% above Option A -15% catastrophe GTT
+  const timex = resolveCanonicalGttOrder(
+    { symbol: 'TIMEX', name: 'Timex Group', currentPrice: 720.20, avgBuyPrice: 738.67, quantity: 784, sma30Week: 623.34, state: 'NORMAL', action: 'HOLD_AND_COMPOUND' },
+    { triggerPrice: 679.51, tier: 'INITIAL_8PCT', setAt: '2026-11-18T06:49:29.931Z' }
+  );
+  assert.equal(timex.tier, 'INITIAL_15PCT');
+  assert.equal(timex.targetSlPrice, 627.87);
+  assert.equal(timex.weeklyExitPrice, 664.80);
+  assert.equal(timex.isLegacyGttTier, true);
+  assert.equal(timex.gttStatus, 'ACTION_REQUIRED_AMEND');
+  assert.equal(timex.isActionRequired, true);
+  assert.ok(timex.slDelta < -50, `Expected negative reset delta from ₹679.51 -> ₹627.87, got ${timex.slDelta}`);
+
+  // 2. Zero cmp*0.85 oscillation & zero 30% PnL cliff (SBCL / RPEL class)
+  const gttAt29 = resolveWinnerStopTarget({ cmp: 129, avg: 100, sma30: 95, atrFloor: 112 });
+  const gttAt31 = resolveWinnerStopTarget({ cmp: 131, avg: 100, sma30: 95, atrFloor: 115 });
+  const gttAt60 = resolveWinnerStopTarget({ cmp: 160, avg: 100, sma30: 95, atrFloor: 140 });
+  assert.equal(gttAt29, 88.35);
+  assert.equal(gttAt31, 88.35);
+  assert.equal(gttAt60, 88.35);
+
+  // 3. SHUKRAMED lagged-SMA floor & GABRIEL wick buffer (> p5 = 5.5%)
+  const shukra = resolveWinnerStopTarget({ cmp: 110.34, avg: 78.93, sma30: 55.81, atrFloor: 91.84 });
+  assert.equal(shukra, 67.09);
+  const gabriel = resolveCanonicalGttOrder(
+    { symbol: 'GABRIEL', name: 'Gabriel India', currentPrice: 1413.35, avgBuyPrice: 1042.84, quantity: 213, sma30Week: 1358.64, state: 'NORMAL', action: 'HOLD_AND_COMPOUND' },
+    null
+  );
+  assert.equal(gabriel.targetSlPrice, 1263.54);
+  assert.ok(gabriel.distanceToSlPct > 10, `Expected >10% wick buffer on GABRIEL, got ${gabriel.distanceToSlPct}%`);
+
+  // 4. Mid-week dip below Friday alert (-10% unproven or 30w-SMA winner) shows WATCH_WEEKLY_CLOSE without false sell
+  const unprovenDip = resolveCanonicalGttOrder(
+    { symbol: 'DIPTEST', name: 'Dip Test', currentPrice: 88, avgBuyPrice: 100, quantity: 10, sma30Week: 92, state: 'NORMAL', action: 'HOLD_AND_COMPOUND' },
+    { triggerPrice: 85, tier: 'INITIAL_15PCT', targetQty: 10, setAt: '2026-12-20T00:00:00.000Z' }
+  );
+  assert.equal(unprovenDip.gttStatus, 'WATCH_WEEKLY_CLOSE');
+  assert.equal(unprovenDip.isBreached, false);
+  assert.equal(unprovenDip.isActionRequired, false);
+
+  const winnerDip = resolveCanonicalGttOrder(
+    { symbol: 'WINDIP', name: 'Win Dip', currentPrice: 118, avgBuyPrice: 100, quantity: 10, sma30Week: 120, state: 'WATCH', action: 'MONITOR' },
+    { triggerPrice: 111.6, tier: 'SMA30_TREND_EXIT', targetQty: 10, setAt: '2026-12-20T00:00:00.000Z' }
+  );
+  assert.equal(winnerDip.gttStatus, 'WATCH_WEEKLY_CLOSE');
+  assert.equal(winnerDip.isBreached, false);
+  assert.equal(winnerDip.isActionRequired, false);
+
+  // 5. Canonical renamed-symbol alias lookup (SHUKRAPHAR -> SHUKRAMED)
+  const aliased = lookupActiveStopLoss({ SHUKRAPHAR: { triggerPrice: 72.62, tier: 'INITIAL_8PCT' } }, 'SHUKRAMED');
+  assert.ok(aliased && aliased.triggerPrice === 72.62, 'Renamed symbol must resolve legacy alias GTT entry');
 });

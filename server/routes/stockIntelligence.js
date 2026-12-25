@@ -391,9 +391,9 @@ function reconcileAnalysisList(list = [], holdingMap = new Map(), livePriceMap =
       const unpnl = curVal - invested;
       const pnlPct = invested > 0 ? (unpnl / invested) * 100 : 0;
 
-      // M6 Canonical Reconciliation:
-      // Proven winners (>= +15%) follow confirmed Friday weekly closes (< 30w-SMA for 2 weeks), never intraday flips.
-      // Unproven positions (< +15%) dynamically respond intraday to the hard -10% flash crash stop.
+      // Option A Canonical Reconciliation:
+      // Proven winners (>= +15%) follow 2 consecutive Friday closes < 30w-SMA; catastrophe GTT sits at max(-15% avg, 30w-SMA -7%).
+      // Unproven positions (< +15%) dynamically respond intraday only to the -15% catastrophe GTT (-10% evaluated on Friday close).
       const stopFloor = a.tranche1Trigger || a.trailingFloorPrice || a.chandelierStopPrice;
       const hasProfitCushion = Boolean(a.stagedExitPlan?.hasProfitCushion) || (avgBuy > 0 && pnlPct >= 15);
       let stopFloorBreached = a.stopFloorBreached;
@@ -603,23 +603,29 @@ async function reconcileActionPlanWithLiveHoldings(plan) {
       const cmp = (Number.isFinite(canonical) && canonical > 0 ? canonical : resolveHoldingPrice(h, quote)) || sl.cmp || Number(h.current_price) || 0;
       const avg = Number(h.avg_buy_price) || sl.avgBuyPrice || cmp;
       const targetSlPrice = Number(sl.targetSlPrice) || 0;
-      const isProfitLockTier = String(sl.tier || '').startsWith('PROFIT_LOCK');
-      const isBreached = (sl.tier === 'INITIAL_10PCT' || isProfitLockTier)
+      const weeklyExitPrice = Number(sl.weeklyExitPrice) || 0;
+      const isCanonicalCatTier = sl.tier === 'INITIAL_15PCT' || sl.tier === 'SMA30_TREND_EXIT';
+      const isBreached = isCanonicalCatTier
         ? (cmp > 0 && targetSlPrice > 0 && cmp <= targetSlPrice)
         : Boolean(sl.isBreached && cmp > 0 && targetSlPrice > 0 && cmp <= targetSlPrice);
       const distanceToSlPct = cmp > 0 && targetSlPrice > 0 ? Number((((cmp - targetSlPrice) / cmp) * 100).toFixed(2)) : 0;
       const pnlPct = avg > 0 && cmp > 0 ? Number((((cmp - avg) / avg) * 100).toFixed(2)) : sl.pnlPct;
       const activeGtt = Number(sl.activeGttPrice) || 0;
       const isActiveGttInvalid = !isBreached && activeGtt > 0 && cmp > 0 && activeGtt >= cmp;
+      const isMidWeekWatch = !isBreached && weeklyExitPrice > 0 && cmp > 0 && cmp <= weeklyExitPrice;
       const resolvedGttStatus = isBreached
         ? 'STOP_BREACHED_SELL_NOW'
-        : (isActiveGttInvalid && sl.gttStatus === 'UP_TO_DATE' ? 'ACTION_REQUIRED_AMEND' : sl.gttStatus);
+        : (isActiveGttInvalid && sl.gttStatus === 'UP_TO_DATE'
+            ? 'ACTION_REQUIRED_AMEND'
+            : (isMidWeekWatch && sl.gttStatus === 'UP_TO_DATE' ? 'WATCH_WEEKLY_CLOSE' : sl.gttStatus));
       const resolvedGttLabel = isBreached
         ? 'STOP BREACHED — SELL NOW'
-        : (isActiveGttInvalid && sl.gttStatus === 'UP_TO_DATE' ? 'AMEND GTT DOWN (INVALID ABOVE CMP)' : sl.gttStatusLabel);
+        : (isActiveGttInvalid && sl.gttStatus === 'UP_TO_DATE'
+            ? 'AMEND GTT (> CMP)'
+            : (isMidWeekWatch && sl.gttStatus === 'UP_TO_DATE' ? 'WATCH (AWAIT FRI CLOSE)' : sl.gttStatusLabel));
       const resolvedGttBadge = isBreached
         ? 'rose'
-        : (isActiveGttInvalid && sl.gttStatus === 'UP_TO_DATE' ? 'amber' : sl.gttStatusBadge);
+        : ((isActiveGttInvalid || isMidWeekWatch) && sl.gttStatus === 'UP_TO_DATE' ? 'amber' : sl.gttStatusBadge);
 
       acc.push({
         ...sl,
@@ -630,6 +636,7 @@ async function reconcileActionPlanWithLiveHoldings(plan) {
         pnlPct,
         distanceToSlPct,
         slBufferPct: distanceToSlPct,
+        isMidWeekWatch,
         isBreached,
         isNearSl: isBreached || (distanceToSlPct <= 3.0 && distanceToSlPct >= 0),
         gttStatus: resolvedGttStatus,
@@ -667,9 +674,9 @@ async function reconcileActionPlanWithLiveHoldings(plan) {
       const actionShares = Number(b.actionShares) || 0;
       const actionValue = Math.round(actionShares * cmp * 100) / 100;
       const isOwned = Boolean(h && Number(h.quantity) > 0 && String(h.status || '').toUpperCase() !== 'REDEEMED');
-      const sl = isOwned ? (Number(b.sl) || Math.round(cmp * 90) / 100) : Math.round(cmp * 90) / 100;
-      const weeklySl = Math.round(cmp * 92) / 100;
-      const slPct = cmp > 0 && sl > 0 ? Math.round(((sl - cmp) / cmp) * 1000) / 10 : -10.0;
+      const sl = isOwned ? (Number(b.sl) || Math.round(cmp * 85) / 100) : Math.round(cmp * 85) / 100;
+      const weeklySl = Math.round(cmp * 90) / 100;
+      const slPct = cmp > 0 && sl > 0 ? Math.round(((sl - cmp) / cmp) * 1000) / 10 : -15.0;
       acc.push({
         ...b,
         cmp,
@@ -698,7 +705,18 @@ async function reconcileActionPlanWithLiveHoldings(plan) {
       totalSellsCount: reconciledSells.length,
       sellsProceeds: Math.round(totalSellProceeds * 100) / 100,
       recycledCapital: validRecycledCapital,
-      totalPurchasingPower
+      totalPurchasingPower,
+      stopLossSummary: plan.summary?.stopLossSummary ? {
+        ...plan.summary.stopLossSummary,
+        totalPositions: reconciledStopLoss.length,
+        actionRequiredCount: reconciledStopLoss.filter(a => a.isActionRequired).length,
+        newGttCount: reconciledStopLoss.filter(a => a.gttStatus === 'ACTION_REQUIRED_NEW').length,
+        amendGttCount: reconciledStopLoss.filter(a => a.gttStatus === 'ACTION_REQUIRED_AMEND').length,
+        legacyResetCount: reconciledStopLoss.filter(a => a.isLegacyGttTier && a.isActionRequired).length,
+        watchWeeklyCount: reconciledStopLoss.filter(a => a.gttStatus === 'WATCH_WEEKLY_CLOSE').length,
+        upToDateCount: reconciledStopLoss.filter(a => a.gttStatus === 'UP_TO_DATE').length,
+        nearStopCount: reconciledStopLoss.filter(a => a.isNearSl).length
+      } : plan.summary?.stopLossSummary
     } : plan.summary;
 
     const { rows, csv } = buildActionPlanCsv({

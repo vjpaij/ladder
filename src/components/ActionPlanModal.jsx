@@ -90,7 +90,7 @@ export default function ActionPlanModal({ isOpen, onClose }) {
     if (stopLossFilter === 'ACTION_REQUIRED') return stopLossActions.filter(a => a.isActionRequired);
     if (stopLossFilter === 'AMEND') return stopLossActions.filter(a => a.gttStatus === 'ACTION_REQUIRED_AMEND');
     if (stopLossFilter === 'CORE_RUNNER') return stopLossActions.filter(a => a.tier === 'SMA30_TREND_EXIT' || a.tier === 'TRANCHE2_CORE_RUNNER' || a.actionType === 'AMEND_CORE_RUNNER');
-    if (stopLossFilter === 'INITIAL') return stopLossActions.filter(a => a.tier === 'INITIAL_10PCT' || a.actionType === 'SET_INITIAL');
+    if (stopLossFilter === 'INITIAL') return stopLossActions.filter(a => a.tier === 'INITIAL_15PCT' || a.actionType === 'SET_INITIAL');
     if (stopLossFilter === 'NEW_GTT') return stopLossActions.filter(a => a.gttStatus === 'ACTION_REQUIRED_NEW');
     if (stopLossFilter === 'UP_TO_DATE') return stopLossActions.filter(a => a.gttStatus === 'UP_TO_DATE');
     if (stopLossFilter === 'NEAR_SL') return stopLossActions.filter(a => a.isNearSl);
@@ -852,8 +852,8 @@ export default function ActionPlanModal({ isOpen, onClose }) {
                         const isAccumulate = b.actionType?.includes('ACCUMULATE');
                         const isTranche1 = b.actionType?.includes('TRANCHE 1');
                         const isPilot = b.actionType?.includes('PILOT');
-                        const slVal = b.sl > 0 ? b.sl : b.cmp * 0.90;
-                        const slPct = b.cmp > 0 && slVal > 0 ? (((slVal - b.cmp) / b.cmp) * 100).toFixed(1) : '-10.0';
+                        const slVal = b.sl > 0 ? b.sl : b.cmp * 0.85;
+                        const slPct = b.cmp > 0 && slVal > 0 ? (((slVal - b.cmp) / b.cmp) * 100).toFixed(1) : '-15.0';
                         return (
                           <tr key={idx} className="hover:bg-[var(--hover-bg)] transition-colors">
                             <td className="py-2.5 px-3">
@@ -899,7 +899,7 @@ export default function ActionPlanModal({ isOpen, onClose }) {
                             <td className="py-2.5 px-3 text-right font-mono font-bold text-amber-500 dark:text-amber-400">
                               {formatInr2(slVal)}
                               <div className="text-[9px] text-[var(--text-muted)] font-normal">
-                                {b.isOwned ? `${slPct}% Trailing GTT` : `${slPct}% M6 Flash`}
+                                {b.isOwned ? `${slPct}% Cat. GTT` : `${slPct}% Cat. GTT · Fri ${formatInr2(b.weeklySl || b.cmp * 0.90)}`}
                               </div>
                             </td>
                             <td className="py-2.5 px-3 text-right font-mono text-cyan-600 dark:text-cyan-400">
@@ -1228,7 +1228,7 @@ export default function ActionPlanModal({ isOpen, onClose }) {
                     <div>
                       <span className="font-bold">Broker Action Required: </span>
                       <span>
-                        {summary.stopLossSummary.actionRequiredCount} holding(s) need GTT stop losses set or amended in Zerodha/Groww ({summary.stopLossSummary.amendGttCount ?? 0} trailing amendments, {summary.stopLossSummary.newGttCount ?? 0} new entries).
+                        {summary.stopLossSummary.actionRequiredCount} holding(s) need Catastrophe GTTs set or reset in Zerodha/Groww ({summary.stopLossSummary.amendGttCount ?? 0} amendments{(summary.stopLossSummary.legacyResetCount ?? 0) > 0 ? ` · ${summary.stopLossSummary.legacyResetCount} legacy resets` : ''}, {summary.stopLossSummary.newGttCount ?? 0} new entries).
                       </span>
                     </div>
                   </div>
@@ -1259,8 +1259,8 @@ export default function ActionPlanModal({ isOpen, onClose }) {
                   <span>Unified 100% GTT</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-4 text-[var(--text-muted)]">
-                  <span><strong className="text-amber-600 dark:text-amber-400">&lt; +15% Gain:</strong> 100% Qty @ -10% Flash / -8% Friday</span>
-                  <span><strong className="text-cyan-600 dark:text-cyan-400">≥ +15% Winner:</strong> 100% Qty @ 30w-SMA (2 Friday Closes)</span>
+                  <span><strong className="text-amber-600 dark:text-amber-400">&lt; +15% Gain:</strong> Cat. GTT -15% intra · Alert -10% Fri</span>
+                  <span><strong className="text-cyan-600 dark:text-cyan-400">≥ +15% Winner:</strong> Cat. GTT 30w-SMA -7% (min -15% avg) · Alert 2 Fri &lt; 30w-SMA</span>
                 </div>
               </div>
 
@@ -1311,7 +1311,7 @@ export default function ActionPlanModal({ isOpen, onClose }) {
                       : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                   }`}
                 >
-                  Initial Defense -10% ({stopLossActions.filter(a => a.tier === 'INITIAL_10PCT').length})
+                  Initial Cat. GTT -15% ({stopLossActions.filter(a => a.tier === 'INITIAL_15PCT').length})
                 </button>
                 <button
                   type="button"
@@ -1393,7 +1393,7 @@ export default function ActionPlanModal({ isOpen, onClose }) {
                       <th className="py-2.5 px-3 text-right">Cost Basis</th>
                       <th className="py-2.5 px-3 text-right">P&L %</th>
                       <th className="py-2.5 px-3 text-right text-slate-400">Active GTT</th>
-                      <th className="py-2.5 px-3 text-right text-amber-500 dark:text-amber-400">Target GTT SL (Qty)</th>
+                      <th className="py-2.5 px-3 text-right text-amber-500 dark:text-amber-400">Cat. GTT (Qty)</th>
                       <th className="py-2.5 px-3 text-right text-emerald-500">Delta</th>
                       <th className="py-2.5 px-3 text-right">Buffer</th>
                       <th className="py-2.5 px-3">Execution Guidance & Rationale</th>
@@ -1431,9 +1431,17 @@ export default function ActionPlanModal({ isOpen, onClose }) {
                                 <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border bg-rose-500/20 text-rose-600 dark:text-rose-300 border-rose-500/40 animate-pulse flex items-center gap-1 w-fit">
                                   <span>BREACHED — SELL</span>
                                 </span>
+                              ) : sla.gttStatus === 'ACTION_REQUIRED_AMEND' && sla.isLegacyGttTier ? (
+                                <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border animate-pulse flex items-center gap-1 w-fit ${
+                                  sla.slDelta < 0
+                                    ? 'bg-amber-500/20 text-amber-600 dark:text-amber-300 border-amber-500/40'
+                                    : 'bg-cyan-500/20 text-cyan-600 dark:text-cyan-300 border-cyan-500/40'
+                                }`}>
+                                  <span>RESET ({sla.slDelta >= 0 ? '+' : '-'}₹{Math.abs(sla.slDelta).toFixed(2)})</span>
+                                </span>
                               ) : sla.actionType === 'AMEND_CORE_RUNNER' ? (
                                 <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border bg-cyan-500/20 text-cyan-600 dark:text-cyan-300 border-cyan-500/40 animate-pulse flex items-center gap-1 w-fit">
-                                  <span>AMEND → 30W-SMA</span>
+                                  <span>CAT. GTT → 30W-SMA -7%</span>
                                 </span>
                               ) : sla.actionType === 'SET_TRANCHE1_TRIM' ? (
                                 <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border bg-purple-500/20 text-purple-600 dark:text-purple-300 border-purple-500/40 animate-pulse flex items-center gap-1 w-fit">
@@ -1442,15 +1450,15 @@ export default function ActionPlanModal({ isOpen, onClose }) {
                               ) : sla.gttStatus === 'ACTION_REQUIRED_AMEND' ? (
                                 <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border bg-emerald-500/20 text-emerald-600 dark:text-emerald-300 border-emerald-500/40 animate-pulse flex items-center gap-1 w-fit">
                                   <span>AMEND</span>
-                                  <span>(+₹{sla.slDelta.toFixed(2)})</span>
+                                  <span>({sla.slDelta >= 0 ? '+' : '-'}₹{Math.abs(sla.slDelta).toFixed(2)})</span>
                                 </span>
                               ) : sla.gttStatus === 'WATCH_WEEKLY_CLOSE' ? (
                                 <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border bg-amber-500/20 text-amber-600 dark:text-amber-300 border-amber-500/40 flex items-center gap-1 w-fit">
-                                  <span>WATCH (2-WK)</span>
+                                  <span>WATCH (FRI CLOSE)</span>
                                 </span>
                               ) : sla.gttStatus === 'ACTION_REQUIRED_NEW' ? (
                                 <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border bg-amber-500/20 text-amber-600 dark:text-amber-300 border-amber-500/40 flex items-center gap-1 w-fit">
-                                  <span>SET GTT (-10%)</span>
+                                  <span>SET CAT. GTT (-15%)</span>
                                 </span>
                               ) : (
                                 <span className="text-[10px] font-mono font-medium px-2 py-0.5 rounded-full border bg-slate-500/10 text-[var(--text-muted)] border-slate-500/20 flex items-center gap-1 w-fit">
@@ -1497,11 +1505,16 @@ export default function ActionPlanModal({ isOpen, onClose }) {
                               <div className="text-[9.5px] font-normal text-[var(--text-muted)]">
                                 {sla.targetQty} of {sla.qty} shs
                               </div>
+                              {sla.weeklyExitPrice > 0 && (
+                                <div className="text-[9px] font-normal text-cyan-600 dark:text-cyan-400">
+                                  Fri: {formatInr2(sla.weeklyExitPrice)}
+                                </div>
+                              )}
                             </td>
                             <td className="py-2.5 px-3 text-right font-mono font-bold whitespace-nowrap">
-                              {sla.slDelta > 0 ? (
-                                <span className="text-emerald-600 dark:text-emerald-400 text-[11px]">
-                                  +₹{sla.slDelta.toFixed(2)} (+{sla.slDeltaPct.toFixed(1)}%)
+                              {sla.slDelta !== 0 ? (
+                                <span className={`text-[11px] ${sla.slDelta > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                                  {sla.slDelta > 0 ? '+' : '-'}₹{Math.abs(sla.slDelta).toFixed(2)} ({sla.slDelta > 0 ? '+' : ''}{sla.slDeltaPct.toFixed(1)}%)
                                 </span>
                               ) : sla.gttStatus === 'ACTION_REQUIRED_NEW' ? (
                                 <span className="text-[10px] text-amber-500 font-normal">Initial</span>

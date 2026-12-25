@@ -1085,11 +1085,19 @@ export default function StockAnalysisView({ holdings = [], onSelectHolding, onRe
                             </div>
                           </div>
                           <div className="text-right">
-                            <div className="text-[9px] uppercase text-[var(--text-muted)] font-bold">Unified Trigger</div>
+                            <div className="text-[9px] uppercase text-[var(--text-muted)] font-bold">Catastrophe GTT</div>
                             <div className="text-sm font-black text-inherit">
                               {(selected.currency === 'USD' || isUsMarket) ? '$' : '₹'}{selected.stagedExitPlan.tranche1?.triggerPrice ?? '—'}
                             </div>
                           </div>
+                          {selected.stagedExitPlan.tranche1?.weeklyTriggerPrice > 0 && (
+                            <div className="text-right">
+                              <div className="text-[9px] uppercase text-[var(--text-muted)] font-bold">Fri Close Alert</div>
+                              <div className="text-sm font-black text-cyan-500 dark:text-cyan-400">
+                                {(selected.currency === 'USD' || isUsMarket) ? '$' : '₹'}{selected.stagedExitPlan.tranche1.weeklyTriggerPrice}
+                              </div>
+                            </div>
+                          )}
                         </div>
                       </div>
                     </div>

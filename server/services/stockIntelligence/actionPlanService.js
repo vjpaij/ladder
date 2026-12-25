@@ -22,14 +22,14 @@ import { buildStockAnalyses, calculateTriggeredStagedSell, resolveCanonicalGttOr
 import { validateAndHealStockData } from './dataIntegrityValidator.js';
 import { getTodayIST } from '../marketCalendar.js';
 import { buildCanonicalLivePriceMap, liveQuoteCache, resolveHoldingPrice } from '../priceEngine.js';
-import { getIntelligenceConfig, pruneActiveStopLosses } from './repository.js';
+import { getIntelligenceConfig, lookupActiveStopLoss, pruneActiveStopLosses } from './repository.js';
 import { evaluateExtensionState, resolveEquitySector } from './buyAnalysisService.js';
 import { BUY_ANALYSIS_RULE_VERSION } from '../../routes/buyAnalysis.js';
 import { calculateMarketOpportunity } from './marketOpportunityEngine.js';
 import { resolveCanonicalBaseSymbol } from './symbolAliasService.js';
 import { loadScreenerBundleMap } from './screenerFundamentalsProvider.js';
 
-export const ACTION_PLAN_RULE_VERSION = 'v8.5.8';
+export const ACTION_PLAN_RULE_VERSION = 'v8.5.15';
 export { evaluateExtensionState };
 
 export function buildActionPlanCsv(plan = {}) {
@@ -40,7 +40,7 @@ export function buildActionPlanCsv(plan = {}) {
     'Shares',
     'CMP (INR)',
     'Est. Amount (INR)',
-    'GTT Stop-Loss (INR)',
+    'Catastrophe GTT (INR)',
     'What To Do'
   ]];
 
@@ -49,19 +49,19 @@ export function buildActionPlanCsv(plan = {}) {
     const shares = Number(b.actionShares) || 0;
     const val = round2(b.actionValue || shares * cmp);
     const sl = b.isOwned
-      ? round2(b.sl > 0 ? b.sl : cmp * 0.90)
-      : round2(cmp > 0 ? cmp * 0.90 : b.sl);
-    const weeklySl = round2(cmp * 0.92);
+      ? round2(b.sl > 0 ? b.sl : cmp * 0.85)
+      : round2(cmp > 0 ? cmp * 0.85 : b.sl);
+    const weeklySl = round2(cmp * 0.90);
     const isTranche1 = String(b.actionType || '').includes('TRANCHE 1');
     const actionLabel = b.isOwned
       ? (isTranche1 ? 'BUY (50% PYRAMID)' : 'BUY (PYRAMID ADD)')
       : (isTranche1 ? 'BUY (50% TRANCHE 1)' : 'BUY (NEW)');
     const extTxt = b.extAbove30w ? ` (+${b.extAbove30w}% vs 30w-SMA)` : '';
     const whatToDo = b.isOwned
-      ? `Add ${shares} shs to existing position${isTranche1 ? ` (50% staged${extTxt})` : ''}; set GTT SL at ₹${sl.toFixed(2)}.`
+      ? `Add ${shares} shs to existing position${isTranche1 ? ` (50% staged${extTxt})` : ''}; set Cat. GTT at ₹${sl.toFixed(2)}.`
       : isTranche1
-        ? `Buy ${shares} shs (50% Tranche 1${extTxt}; hold 50% for 50-EMA dip or +4% breakout); set GTT SL ₹${sl.toFixed(2)} (-10% flash / ₹${weeklySl.toFixed(2)} Fri).`
-        : `Buy ${shares} shs; set GTT SL ₹${sl.toFixed(2)} (-10% flash / ₹${weeklySl.toFixed(2)} Fri).`;
+        ? `Buy ${shares} shs (50% Tranche 1${extTxt}; hold 50% for 50-EMA dip or +4% breakout); set Cat. GTT ₹${sl.toFixed(2)} (-15% intra / ₹${weeklySl.toFixed(2)} Fri -10%).`
+        : `Buy ${shares} shs; set Cat. GTT ₹${sl.toFixed(2)} (-15% intra / ₹${weeklySl.toFixed(2)} Fri -10%).`;
 
     rows.push([
       actionLabel,
@@ -101,12 +101,13 @@ export function buildActionPlanCsv(plan = {}) {
     const sl = round2(a.targetSlPrice);
     const isBreach = a.gttStatus === 'STOP_BREACHED_SELL_NOW';
     const isNew = a.gttStatus === 'ACTION_REQUIRED_NEW';
-    const actionLabel = isBreach ? 'SELL NOW (SL BREACHED)' : (isNew ? 'SET GTT SL' : 'AMEND GTT SL');
+    const actionLabel = isBreach ? 'SELL NOW (SL BREACHED)' : (isNew ? 'SET CAT. GTT' : 'AMEND CAT. GTT');
+    const friNote = a.weeklyExitPrice > 0 ? ` Fri close alert: ₹${Number(a.weeklyExitPrice).toFixed(2)} (${a.weeklyExitRule || 'weekly close'}).` : '';
     const whatToDo = isBreach
-      ? `Exit ${qty} shs immediately (CMP ₹${cmp.toFixed(2)} <= SL ₹${sl.toFixed(2)}).`
+      ? `Exit ${qty} shs immediately (CMP ₹${cmp.toFixed(2)} <= Cat. GTT ₹${sl.toFixed(2)}).`
       : (a.activeGttPrice > 0
-          ? `Update broker GTT SL from ₹${Number(a.activeGttPrice).toFixed(2)} to ₹${sl.toFixed(2)} for ${qty} shs.`
-          : `Place broker GTT SL at ₹${sl.toFixed(2)} for all ${qty} shs.`);
+          ? `Update broker Cat. GTT from ₹${Number(a.activeGttPrice).toFixed(2)} to ₹${sl.toFixed(2)} (${qty} shs).${friNote}`
+          : `Place broker Cat. GTT at ₹${sl.toFixed(2)} for all ${qty} shs.${friNote}`);
     rows.push([
       actionLabel,
       a.symbol,
@@ -355,18 +356,19 @@ export async function computeActionPlanBase({
     loadHistoricalPricesAsync()
   ]);
 
-  // Auto-prune any activeStopLosses for holdings that are liquidated (quantity <= 0 / status === 'REDEEMED') or no longer in portfolio
+  // Auto-prune any activeStopLosses for liquidated holdings (resolving renamed ticker aliases canonically)
   const staleStopLossSymbols = Object.keys(userConfig?.activeStopLosses || {}).filter(sym => {
-    const h = holdings.find(item => item.symbol === sym);
+    const canonical = resolveCanonicalBaseSymbol(sym);
+    const h = holdings.find(item => item.symbol === sym || resolveCanonicalBaseSymbol(item.symbol) === canonical);
     return !h || Number(h.quantity) <= 0 || String(h.status || '').toUpperCase() === 'REDEEMED';
   });
   if (staleStopLossSymbols.length > 0) {
-    for (const sym of staleStopLossSymbols) {
-      delete userConfig.activeStopLosses[sym];
-    }
     try {
-      pruneActiveStopLosses(userId, staleStopLossSymbols);
-    } catch (_) {}
+      const prunedMap = pruneActiveStopLosses(userId, staleStopLossSymbols);
+      userConfig.activeStopLosses = { ...prunedMap };
+    } catch (_) {
+      for (const sym of staleStopLossSymbols) delete userConfig.activeStopLosses[sym];
+    }
   }
 
   // Filter for strictly active, non-redeemed holdings with quantity > 0
@@ -800,21 +802,21 @@ export async function computeActionPlanBase({
       : 0;
     const targetAmount = round2(targetShares * cmp);
 
-    // M6 Initial & Blended-Cost Stop Parity:
-    // Unproven fresh entries anchor 100% to -10% Flash Stop (-8% Friday Close).
-    // Owned additions check post-add blended cost: if blended gain drops < +15%, protect at least blendedCost * 0.90.
-    const existingSl = round2(heldAnalysis?.stagedExitPlan?.tranche1?.triggerPrice || heldAnalysis?.sma30Week || rawSl || cmp * 0.90);
+    // Option A (OptA2) Catastrophe-GTT & Blended-Cost Stop Parity:
+    // Unproven fresh entries anchor 100% to -15% intraday catastrophe GTT (-10% Friday close exit alert).
+    // Owned additions check post-add blended cost: if blended gain drops < +15%, protect at least blendedCost * 0.85.
+    const existingSl = round2(heldAnalysis?.stagedExitPlan?.tranche1?.triggerPrice || heldAnalysis?.sma30Week || rawSl || cmp * 0.85);
     let sl = isOwned
       ? existingSl
-      : (cmp > 0 ? round2(cmp * 0.90) : round2(rawSl));
+      : (cmp > 0 ? round2(cmp * 0.85) : round2(rawSl));
     if (isOwned && targetShares > 0 && avgPrice > 0 && cmp > 0) {
       const blendedAvg = (heldQty * avgPrice + targetShares * cmp) / (heldQty + targetShares);
       const blendedGainPct = ((cmp / blendedAvg) - 1) * 100;
       if (blendedGainPct < 15) {
-        sl = round2(Math.min(cmp * 0.95, Math.max(existingSl, blendedAvg * 0.90)));
+        sl = round2(Math.min(cmp * 0.95, Math.max(existingSl, blendedAvg * 0.85)));
       }
     }
-    const slPct = cmp > 0 && sl > 0 ? round2(((sl - cmp) / cmp) * 100) : -10.0;
+    const slPct = cmp > 0 && sl > 0 ? round2(((sl - cmp) / cmp) * 100) : -15.0;
 
     // Priority Rank Score (Canonical Fresh Stage-2 & Multibagger Opportunity Engine):
     // Mirrors buyAnalysisService.opportunityScore (+8 Fresh Stage-2 Sweet Spot) so non-extended early leaders lead Immediate Buys.
@@ -883,7 +885,7 @@ export async function computeActionPlanBase({
       cmp,
       sl,
       slPct,
-      weeklySl: cmp > 0 ? round2(cmp * 0.92) : 0,
+      weeklySl: cmp > 0 ? round2(cmp * 0.90) : 0,
       extAbove30w: extState.ext30w ?? x.executiveStrategy?.extAbove30w ?? null,
       tgt,
       stance,
@@ -1147,15 +1149,10 @@ export async function computeActionPlanBase({
     })
     .sort((a, b) => b.mps - a.mps || b.val - a.val);
 
-  // 3d. Stop Loss & GTT Execution Engine for Open Holdings
-  // Determines exact GTT stop-loss trigger price for every held position:
-  // - Tier 1: Fresh / Minor Gain (< +15% Gain) -> Hard -8.0% Initial Entry Protection
-  // - Tier 2: Established Profit (+15% to +30% Gain) -> Breakeven Capital Lock (Entry + 1% statutory cushion)
-  // - Tier 3: Strong Compounder (+30% to +50% Gain) -> Trailing 50-EMA / 30w-SMA (Lock >= +15% profit floor)
-  // - Tier 4: Multibagger Runner (+50%+ Gain / Doubler) -> Trailing 50-EMA / 30w-SMA (Ride on House Money)
+  // 3d. Catastrophe GTT & Weekly-Close Alert Engine (Option A / OptA2)
   const stopLossActions = heldAnalyses
     .filter(a => Number(a.quantity) > 0 && !pruningSells.some(p => p.symbol === a.symbol) && !fullExitSells.some(s => s.symbol === a.symbol))
-    .map(a => resolveCanonicalGttOrder(a, userConfig?.activeStopLosses?.[a.symbol] || null))
+    .map(a => resolveCanonicalGttOrder(a, lookupActiveStopLoss(userConfig?.activeStopLosses, a.symbol)))
     .sort((a, b) => {
       if (a.isActionRequired !== b.isActionRequired) return a.isActionRequired ? -1 : 1;
       if (b.slDelta !== a.slDelta) return b.slDelta - a.slDelta;
@@ -1434,10 +1431,10 @@ export async function generateActionPlan({
         actionShares: fundedShares,
         actionValue: fundedValue,
         note: (cand.isOwned
-          ? `Add ${fundedShares} shs (holding ${cand.heldQty} shs): ${cand.sizing.summary}. GTT SL ₹${cand.sl.toFixed(2)}.`
+          ? `Add ${fundedShares} shs (holding ${cand.heldQty} shs): ${cand.sizing.summary}. Cat. GTT ₹${cand.sl.toFixed(2)}.`
           : cand.actionType?.includes('TRANCHE 1')
-            ? `Buy ${fundedShares} shs (50% Tranche 1${cand.extAbove30w ? ` · +${cand.extAbove30w}% vs 30w-SMA` : ''}; hold 50% for 50-EMA pullback or +4% breakout). M6 GTT SL ₹${cand.sl.toFixed(2)} (-10% flash / ₹${cand.weeklySl?.toFixed(2) || (cand.cmp * 0.92).toFixed(2)} Fri), Target ₹${cand.tgt > 0 ? cand.tgt.toFixed(2) : '—'}.`
-            : `Buy ${fundedShares} shs (${cand.sizing.tierLabel}). M6 GTT SL ₹${cand.sl.toFixed(2)} (-10% flash / ₹${cand.weeklySl?.toFixed(2) || (cand.cmp * 0.92).toFixed(2)} Fri), Target ₹${cand.tgt > 0 ? cand.tgt.toFixed(2) : '—'}.`) + partialNote
+            ? `Buy ${fundedShares} shs (50% Tranche 1${cand.extAbove30w ? ` · +${cand.extAbove30w}% vs 30w-SMA` : ''}; hold 50% for 50-EMA pullback or +4% breakout). Cat. GTT ₹${cand.sl.toFixed(2)} (-15% intra / ₹${cand.weeklySl?.toFixed(2) || (cand.cmp * 0.90).toFixed(2)} Fri -10%), Target ₹${cand.tgt > 0 ? cand.tgt.toFixed(2) : '—'}.`
+            : `Buy ${fundedShares} shs (${cand.sizing.tierLabel}). Cat. GTT ₹${cand.sl.toFixed(2)} (-15% intra / ₹${cand.weeklySl?.toFixed(2) || (cand.cmp * 0.90).toFixed(2)} Fri -10%), Target ₹${cand.tgt > 0 ? cand.tgt.toFixed(2) : '—'}.`) + partialNote
       });
     } else {
       const withinDailySpend = dailySpend + effectiveAmount <= effectiveDeploymentCap;
@@ -1512,8 +1509,8 @@ export async function generateActionPlan({
       pruningProceeds: round2(pruningSells.reduce((sum, p) => sum + p.actionValue, 0)),
       marketRegime,
       minMarketCapFloorCr: minMcapFloor,
-      hardStopLossPct: 10.0,
-      holdingHorizonMonths: '12–24+ Months (2-Wk < 30w-SMA Exit)'
+      hardStopLossPct: 15.0,
+      holdingHorizonMonths: '12–24+ Months (2-Wk < 30w-SMA · -7% Cat. GTT)'
     },
     marketOpportunity: {
       moi: marketOpportunity.moi,
@@ -1532,6 +1529,8 @@ export async function generateActionPlan({
       actionRequiredCount: stopLossActions.filter(a => a.isActionRequired).length,
       newGttCount: stopLossActions.filter(a => a.gttStatus === 'ACTION_REQUIRED_NEW').length,
       amendGttCount: stopLossActions.filter(a => a.gttStatus === 'ACTION_REQUIRED_AMEND').length,
+      legacyResetCount: stopLossActions.filter(a => a.isLegacyGttTier && a.isActionRequired).length,
+      watchWeeklyCount: stopLossActions.filter(a => a.gttStatus === 'WATCH_WEEKLY_CLOSE').length,
       upToDateCount: stopLossActions.filter(a => a.gttStatus === 'UP_TO_DATE').length,
       coreRunnersCount: stopLossActions.filter(a => a.actionType === 'AMEND_CORE_RUNNER').length,
       tranche1TrimsCount: stopLossActions.filter(a => a.actionType === 'SET_TRANCHE1_TRIM').length,

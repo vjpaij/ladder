@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import zlib from 'node:zlib';
 import { supabaseAdmin } from '../../supabaseAdminClient.js';
 import { loadScreenerBundleMap } from './screenerFundamentalsProvider.js';
+import { resolveCanonicalBaseSymbol } from './symbolAliasService.js';
 
 const DATA_DIR = path.join(process.cwd(), 'data');
 const STATE_FILE = path.join(DATA_DIR, 'stock_intelligence_state.json');
@@ -133,7 +134,12 @@ export function resolveConfigUserKey(userId, document) {
 export function getIntelligenceConfig(userId) {
   const document = loadConfigDocument();
   const key = resolveConfigUserKey(userId, document);
-  return { ...DEFAULT_CONFIG, ...(document.byUser?.[key] || {}) };
+  const stored = document.byUser?.[key] || {};
+  return {
+    ...DEFAULT_CONFIG,
+    ...stored,
+    activeStopLosses: { ...(stored.activeStopLosses || {}) }
+  };
 }
 
 export function saveIntelligenceConfig(userId, input) {
@@ -217,16 +223,34 @@ export function saveIntelligenceConfig(userId, input) {
   return config;
 }
 
+export function lookupActiveStopLoss(activeStopLosses = {}, symbol = '') {
+  if (!activeStopLosses || !symbol) return null;
+  if (activeStopLosses[symbol]) return activeStopLosses[symbol];
+  const canonical = resolveCanonicalBaseSymbol(symbol);
+  if (!canonical) return null;
+  if (activeStopLosses[canonical]) return activeStopLosses[canonical];
+  for (const [k, v] of Object.entries(activeStopLosses)) {
+    if (resolveCanonicalBaseSymbol(k) === canonical) return v;
+  }
+  return null;
+}
+
 export function saveActiveStopLoss(userId, symbol, triggerPrice, metadata = {}) {
   const document = loadConfigDocument();
   const key = resolveConfigUserKey(userId, document);
   const userConfig = document.byUser?.[key] || { ...DEFAULT_CONFIG };
-  const currentSlMap = userConfig.activeStopLosses || {};
+  const currentSlMap = { ...(userConfig.activeStopLosses || {}) };
+  const canonical = resolveCanonicalBaseSymbol(symbol) || symbol;
+  for (const k of Object.keys(currentSlMap)) {
+    if (k !== canonical && resolveCanonicalBaseSymbol(k) === canonical) {
+      delete currentSlMap[k];
+    }
+  }
   const updatedSlMap = {
     ...currentSlMap,
-    [symbol]: {
+    [canonical]: {
       triggerPrice: Number(Number(triggerPrice).toFixed(2)),
-      tier: metadata.tier || 'INITIAL_8PCT',
+      tier: metadata.tier || 'INITIAL_15PCT',
       rationale: metadata.rationale || '',
       setAt: new Date().toISOString()
     }
@@ -246,9 +270,15 @@ export function saveBulkActiveStopLosses(userId, entries = []) {
   const now = new Date().toISOString();
   for (const entry of entries) {
     if (entry.symbol && entry.triggerPrice) {
-      currentSlMap[entry.symbol] = {
+      const canonical = resolveCanonicalBaseSymbol(entry.symbol) || entry.symbol;
+      for (const k of Object.keys(currentSlMap)) {
+        if (k !== canonical && resolveCanonicalBaseSymbol(k) === canonical) {
+          delete currentSlMap[k];
+        }
+      }
+      currentSlMap[canonical] = {
         triggerPrice: Number(Number(entry.triggerPrice).toFixed(2)),
-        tier: entry.tier || 'INITIAL_8PCT',
+        tier: entry.tier || 'INITIAL_15PCT',
         rationale: entry.rationale || '',
         setAt: now
       };
@@ -265,11 +295,20 @@ export function deleteActiveStopLoss(userId, symbol) {
   const document = loadConfigDocument();
   const key = resolveConfigUserKey(userId, document);
   const userConfig = document.byUser?.[key] || { ...DEFAULT_CONFIG };
-  if (userConfig.activeStopLosses && userConfig.activeStopLosses[symbol]) {
-    delete userConfig.activeStopLosses[symbol];
-    userConfig.updatedAt = new Date().toISOString();
-    document.byUser = { ...(document.byUser || {}), [key]: userConfig };
-    persistConfigDocument(document);
+  const canonical = resolveCanonicalBaseSymbol(symbol) || symbol;
+  if (userConfig.activeStopLosses) {
+    let deleted = false;
+    for (const k of Object.keys(userConfig.activeStopLosses)) {
+      if (k === symbol || resolveCanonicalBaseSymbol(k) === canonical) {
+        delete userConfig.activeStopLosses[k];
+        deleted = true;
+      }
+    }
+    if (deleted) {
+      userConfig.updatedAt = new Date().toISOString();
+      document.byUser = { ...(document.byUser || {}), [key]: userConfig };
+      persistConfigDocument(document);
+    }
   }
   return userConfig.activeStopLosses || {};
 }
@@ -282,8 +321,12 @@ export function pruneActiveStopLosses(userId, symbols = []) {
   if (!userConfig.activeStopLosses) return {};
   let modified = false;
   for (const sym of symbols) {
+    const canonical = resolveCanonicalBaseSymbol(sym) || sym;
     if (userConfig.activeStopLosses[sym]) {
       delete userConfig.activeStopLosses[sym];
+      modified = true;
+    } else if (userConfig.activeStopLosses[canonical]) {
+      delete userConfig.activeStopLosses[canonical];
       modified = true;
     }
   }
